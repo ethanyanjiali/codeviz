@@ -35,6 +35,7 @@ Integrations (URL scheme, CLI, HTTP API, discovery file): `docs/INTEGRATION.md`.
 backend and serves `web/` straight from this folder).
 Credentials: default provider is the Claude subscription via the Claude Code CLI (`claude`
 logged in with `/login`, claude.ai account). Claude API: `ant auth login` or `ANTHROPIC_API_KEY`.
+Codex / Antigravity / Grok CLIs: installed and signed in (`codex login`, `agy`, `grok login`).
 Other providers: their env var (see `PRESETS` in `codeviz/llm/providers.py`) or a key typed into the UI.
 
 ### Manual checks (not automated)
@@ -52,7 +53,8 @@ Other providers: their env var (see `PRESETS` in `codeviz/llm/providers.py`) or 
 codeviz/
   sources.py          path | git URL -> local dir
   indexer/            static index (core, fs, model, python_lang, regex_langs, views)
-  llm/                Provider interface (structured + chat): anthropic, openai_compat, claude_code, fake
+  llm/                Provider interface (structured + chat): anthropic, openai_compat, claude_code,
+                      agent_cli (codex/antigravity/grok), plugins, fake
   explain/            schemas (Level/Part), repo_tools, tasks (generate_level / chat_turn)
   store.py jobs.py    persistence, background jobs
   server.py           FastAPI routes (create_app)
@@ -65,6 +67,13 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 
 ## Status
 _Update this section at the end of every work session._
+
+**2026-12-09 — Local agent CLIs as providers (D-021), unreleased.**
+- New presets: ChatGPT plan (Codex CLI), Google account (Antigravity CLI), Grok (Grok Build CLI),
+  via `codeviz/llm/agent_cli.py`. Each verified live on a tiny repo (structured Level + chat);
+  a full SGLang dive with them is still untested. 43 offline tests pass.
+- Release builds now bundle uv (D-022): v0.5.0 quit on Macs without uv. v0.6.0 zip built and
+  verified in a clean environment (no uv, no Python, empty data folder). Not yet published.
 
 **2026-12-09 — v0.5.0 published (D-019, D-020).**
 - Plugins: "Download agent guide" / "Copy prompt for an agent". Appearance buttons fixed.

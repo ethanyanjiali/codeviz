@@ -6,6 +6,50 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-022 · 2026-12-09 · Release builds bundle uv
+**Decision:** `npm run release` downloads a pinned official uv release (`UV_VERSION` in
+desktop/scripts/release.js, currently 0.13.13) for the build Mac's arch, verifies its published
+sha256, puts it in `desktop/vendor/uv` (git-ignored), and electron-builder ships it as
+`Contents/Resources/vendor/uv`; the release script then runs it once as a check. main.js uses the
+bundled uv when present, else `uv` on PATH (local builds). On the first launch (no venv yet) the
+splash says it is setting up, and the startup wait is 10 minutes (2 otherwise); the wait now
+fails loudly instead of continuing as if the backend were up. `CODEVIZ_USER_DATA` points the app
+at another data folder, used to test a fresh-machine launch.
+**Why:** v0.5.0 on a Mac without uv showed "needs uv" and quit. uv is a single binary linked only
+against system libraries, so bundling it (~40 MB) removes the only prerequisite.
+**Implies:** First launch needs internet (Python + wheels, cached by uv afterwards). Verified with
+the v0.6.0 zip in a clean environment (PATH=/usr/bin:/bin, empty data folder, empty uv cache,
+`UV_PYTHON_PREFERENCE=only-managed`): uv fetched CPython and the dependencies and the backend was
+healthy in 6 s. To update uv, bump `UV_VERSION`.
+
+## D-021 · 2026-12-09 · Local agent CLIs as providers: Codex, Antigravity, Grok Build
+**Decision:** New `codeviz/llm/agent_cli.py`. A base `AgentCLIProvider` runs a coding-agent CLI
+headless in an empty temp cwd, read-only, pointing it at the repo by absolute path, and maps it
+onto the `Provider` interface. Subclasses only build the command line and parse the event stream:
+- **Codex** (`codex exec --json --ephemeral -s read-only -C <tmp> -`): prompt on stdin, schema via
+  `--output-schema` (made OpenAI-strict: all properties required, no extras); answer = last
+  `agent_message`. No system-prompt flag, so instructions are prepended to the prompt.
+- **Antigravity** (`agy -p=<prompt> --output-format stream-json --mode plan --sandbox`): the
+  prompt must be attached to `-p=` (a separate argument is misparsed); schema via `--json-schema`
+  → `result.structured_output`. Headless mode auto-denies any tool needing permission (shell,
+  edits), which is what keeps it read-only.
+- **Grok Build** (`grok --prompt-file <tmp>/prompt.md --rules <system> --output-format stream-json
+  --tools read_file,grep,glob --permission-mode dontAsk --no-memory --no-subagents`):
+  `--json-schema` is refused on Cursor-managed logins, so structured output uses the generic path:
+  schema embedded in the prompt → JSON extracted → pydantic validation → one repair round with the
+  error. The answer is the last assistant message (`result.result` concatenates all of them). The
+  read-only tool list is always passed: an empty `--tools` does not mean "no tools".
+Presets carry `"cli": true` (UI hides the API-key field) and `"short"` (top-bar label).
+`claude_code.py` was left as is (it predates this and is tested separately).
+**Why:** User wanted to use their local Codex, Antigravity and Grok subscriptions, not just API
+keys. One shared base keeps each CLI to ~40 lines and makes the next CLI cheap to add.
+**Implies:** Each CLI must be installed and signed in on the machine running Codeviz. Codex and
+Antigravity don't report the model id in their event stream, so levels made with model "default"
+are labelled with the configured model only when one is set. Verified live (Dec 2026 CLI
+versions: codex 0.172, agy 1.5.27, grok 2.0.15) for one structured Level and one chat each on a
+tiny repo; not yet run on a full SGLang dive. CLI output formats can change between versions:
+`tests/test_agent_cli.py` holds recorded event streams to update when they do.
+
 ## D-020 · 2026-12-09 · Release builds bundle the backend; published on GitHub
 **Decision:** `npm run release` (desktop/scripts/release.js) builds an app with the Python
 backend, web UI, docs and examples copied into `Contents/Resources/backend` (no `project.json`), and
@@ -18,7 +62,7 @@ a missing `uv` now shows a dialog instead of hanging.
 **Why:** User wants to download the app on other machines from a public GitHub repo. The first
 release test exposed a load-time bug (a const read before declaration) that made the packaged app
 hang behind an invisible error dialog — hence the pre-build check and startup log.
-**Implies:** Target machines need only `uv` (`brew install uv`; uv fetches Python) and, for the
+**Implies:** (Superseded by D-022: uv is now bundled.) Target machines need only `uv` (`brew install uv`; uv fetches Python) and, for the
 default provider, the `claude` CLI logged in. The app is ad-hoc signed and not notarized:
 downloaded copies are quarantined by macOS — first launch via right-click → Open, or
 `xattr -dr com.apple.quarantine /Applications/Codeviz.app`. Builds are Apple-Silicon (arm64) only

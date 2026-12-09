@@ -5,6 +5,7 @@
     Provider.chat(system, history, tools, run_tool, emit, workdir=) -> str
 
 Kinds: anthropic | openai_compat | claude_code (Claude subscription via the Claude Code CLI)
+       | codex_cli | antigravity_cli | grok_cli (local agent CLIs, see agent_cli.py)
        | plugin (user-installed provider plugins, see plugins.py)
     Provider.list_models() -> list[str]
 """

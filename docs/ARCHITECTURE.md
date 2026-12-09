@@ -47,6 +47,7 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `indexer/views.py` | Scoping + LLM outline | `assign_groups(index, {id: [prefixes]})`, `modules_in_scope(index, prefixes)`, `outline_for_llm(index, max_chars, scope)` | — |
 | `codeviz/llm/` | LLM vendors | `Provider.structured(system, user, schema, emit)`, `Provider.chat(system, history, tools, run_tool, emit, workdir)`, `Provider.list_models()`; `make_provider(ProviderConfig)`; `PRESETS`; `inline_schema` | New vendor: subclass `Provider`, register in `make_provider` + `PRESETS` |
 | `llm/claude_code.py` | Claude subscription via `claude -p` (read-only Read/Grep/Glob, isolated temp cwd) | same `Provider` interface; uses `workdir` | — |
+| `llm/agent_cli.py` | Codex, Antigravity and Grok Build CLIs run headless (read-only, isolated temp cwd); shared `AgentCLIProvider` does the subprocess, timeout, transcript, native-schema-or-prompt+repair structured output | subclass hooks: `command(prompt, system, schema, workdir, cwd) -> Invocation`, `parse(lines, workdir, emit) -> CLIResult`; `CLI_PROVIDERS` | New agent CLI: one subclass + a `CLI_PROVIDERS` entry + a `PRESETS` entry (`"cli": True`) |
 | `llm/plugins.py` | Provider plugins: discovery, `CommandProvider` (codeviz-provider/1 over stdin/stdout), Python plugins | `discover(dirs) -> [PluginInfo]`, `make_plugin_provider(cfg, plugins)`, `default_plugin_dirs(home)`; protocol in docs/PLUGINS.md | New plugin kinds here |
 | `llm/fake.py` | Test double | `FakeProvider(responses, tool_script, reply)` | — |
 | `codeviz/explain/` | Diagram levels + conversations | `generate_level(provider, index, chain, emit) -> Level`, `chat_turn(provider, index, chain, history, emit) -> str` | New panel feature: a task here + route + a button in the panel bar |
@@ -57,7 +58,7 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `codeviz/jobs.py` | Background execution | `JobManager.submit(kind, title, fn(emit)) -> Job` | — |
 | `codeviz/server.py` | HTTP wiring only | `create_app(store, jobs, clone_dir, provider_factory, plugin_dirs, settings)` (wraps the factory to resolve `kind="plugin"`) | Keep logic out of routes |
 | `web/` | UI (plain JS; CDN: dagre for layout, marked + DOMPurify for chat markdown) | JSON API below; deep links `#repo=…`/`#open=…`/`#settings=…` | — |
-| `desktop/` | Electron shell: spawns the backend via `uv`, native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bundle Python here to drop the project/uv dependency |
+| `desktop/` | Electron shell: spawns the backend via `uv` (bundled in release builds, D-022), native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bump `UV_VERSION` in scripts/release.js to update the bundled uv |
 
 ## HTTP API
 
@@ -107,6 +108,7 @@ dives and chat context.
 
 `uv run pytest` — fully offline. `tests/conftest.py` builds a tiny multi-language repo and canned
 Level output. Provider logic is tested with scripted stand-ins for the vendor SDK clients
-(`test_providers.py`) and a fake `claude` executable (`test_claude_code.py`); tasks and the HTTP
+(`test_providers.py`), a fake `claude` executable (`test_claude_code.py`), and recorded event
+streams + a fake executable for the other agent CLIs (`test_agent_cli.py`); tasks and the HTTP
 API with `FakeProvider`. Not automated: live LLM calls and browser rendering (see AGENTS.md →
 "Manual checks").

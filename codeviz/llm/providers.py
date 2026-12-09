@@ -11,6 +11,9 @@ Providers:
 - "openai_compat"  Any OpenAI-compatible Chat Completions endpoint via the OpenAI SDK
                    (OpenAI, Gemini's OpenAI endpoint, OpenRouter, Ollama, vLLM, SGLang ...).
 - "claude_code"    Claude Code CLI headless (claude_code.py): uses a Claude subscription.
+- "codex_cli" | "antigravity_cli" | "grok_cli"
+                   Other local coding-agent CLIs run headless (agent_cli.py, D-021): bill the
+                   account each CLI is signed in with.
 - "plugin"         A user-installed provider plugin (plugins.py, docs/PLUGINS.md); created by the
                    server's provider factory, which knows the plugin folders.
 """
@@ -34,7 +37,8 @@ RunTool = Callable[[str, dict], str]
 
 @dataclass
 class ProviderConfig:
-    kind: str                       # "anthropic" | "openai_compat"
+    kind: str                       # "anthropic" | "openai_compat" | "claude_code" | "codex_cli" |
+                                    # "antigravity_cli" | "grok_cli" | "plugin"
     model: str
     base_url: str | None = None
     api_key: str | None = None      # held in memory only; never written to disk
@@ -55,10 +59,23 @@ class ProviderConfig:
 
 
 PRESETS = [
-    {"id": "claude_code", "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code",
+    {"id": "claude_code", "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
      "note": "Runs `claude -p` with read-only tools; billed to whatever Claude Code is logged in with "
              "(run /login with your Claude Pro/Max account). Counts toward your plan's usage limits."},
+    {"id": "codex_cli", "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
+     "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
+     "note": "Runs `codex exec` in a read-only sandbox; billed to whatever Codex is logged in with "
+             "(`codex login`). Counts toward your ChatGPT plan's limits."},
+    {"id": "antigravity_cli", "label": "Google account (via Antigravity CLI)", "kind": "antigravity_cli", "cli": True,
+     "short": "Antigravity", "base_url": None, "api_key_env": None, "model": "default", "effort": "",
+     "key_optional": True,
+     "note": "Runs `agy -p` in plan mode; tools that need permission (shell, edits) are denied. "
+             "Billed to the account Antigravity is signed in with."},
+    {"id": "grok_cli", "label": "Grok (via Grok Build CLI)", "kind": "grok_cli", "cli": True, "short": "Grok",
+     "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
+     "note": "Runs `grok -p` with read-only tools (read_file, grep, glob). Billed to the account "
+             "`grok whoami` shows."},
     {"id": "anthropic", "label": "Anthropic (Claude)", "kind": "anthropic",
      "base_url": None, "api_key_env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5",
      "effort": "high", "key_optional": True,
@@ -86,6 +103,9 @@ def make_provider(cfg: ProviderConfig) -> "Provider":
     if cfg.kind == "claude_code":
         from .claude_code import ClaudeCodeProvider
         return ClaudeCodeProvider(cfg)
+    from .agent_cli import CLI_PROVIDERS
+    if cfg.kind in CLI_PROVIDERS:
+        return CLI_PROVIDERS[cfg.kind](cfg)
     raise ValueError(f"Unknown provider kind: {cfg.kind}")
 
 
