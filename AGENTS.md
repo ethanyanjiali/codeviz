@@ -68,12 +68,13 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 ## Status
 _Update this section at the end of every work session._
 
-**2026-12-09 — Local agent CLIs as providers (D-021), unreleased.**
+**2026-12-09 — v0.6.0 published: local agent CLIs as providers (D-021), bundled uv (D-022).**
 - New presets: ChatGPT plan (Codex CLI), Google account (Antigravity CLI), Grok (Grok Build CLI),
   via `codeviz/llm/agent_cli.py`. Each verified live on a tiny repo (structured Level + chat);
   a full SGLang dive with them is still untested. 43 offline tests pass.
 - Release builds now bundle uv (D-022): v0.5.0 quit on Macs without uv. v0.6.0 zip built and
-  verified in a clean environment (no uv, no Python, empty data folder). Not yet published.
+  verified in a clean environment (no uv, no Python, empty data folder). Published as v0.6.0.
+- Versioning: future releases are patch bumps (0.6.1, 0.6.2, …) unless the user says otherwise.
 
 **2026-12-09 — v0.5.0 published (D-019, D-020).**
 - Plugins: "Download agent guide" / "Copy prompt for an agent". Appearance buttons fixed.
