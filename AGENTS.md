@@ -70,7 +70,7 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 ## Status
 _Update this section at the end of every work session._
 
-**2026-12-09 — 0.8 Phase 1 implemented, unreleased: remote dev boxes (D-030, docs/REMOTE.md,
+**2026-12-09 — v0.8.0 published: remote dev boxes (D-030, docs/REMOTE.md,
 docs/PLAN-0.8.md).** Backend on the box over SSH (token, roots, approved providers, bundle install
 without a package index, reconnect), Settings → Connections, chat answers link to code. Verified
 end-to-end with a stand-in ssh on this Mac; **not yet on a real Linux box** — next step is the test
