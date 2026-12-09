@@ -11,8 +11,11 @@ Plugins live in a plugins folder (default `<CODEVIZ_HOME>/plugins`, plus any pat
        structured: {"protocol", "op": "structured", "model", "effort", "system", "user", "schema"}
                 -> {"ok": true, "output": {...matches schema...}, "model": "<model used>"}
        chat:       {"protocol", "op": "chat", "model", "effort", "system", "messages": [...],
-                    "workdir": "<repo root>"}
+                    "workdir": "<repo root>", "capabilities": {"web", "mcp", "shell"}}   # 1.1
                 -> {"ok": true, "text": "<markdown reply>", "model": "<model used>"}
+   Protocol 1.1 (D-026) adds `capabilities` to chat requests: what the user enabled for the chat
+   agent, limited to what the manifest declares in `"capabilities": ["web", "mcp", "shell"]`.
+   1.0 plugins get 1.0 requests (no capabilities) and are offered as read-only.
        errors:     {"ok": false, "error": "..."} or a non-zero exit (stderr tail is shown)
    Each stderr line is streamed to the UI as progress. Chat agents must read the code in
    `workdir` themselves, read-only (as Claude Code / Codex-style CLIs do).
@@ -35,9 +38,11 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .providers import Provider, ProviderConfig, ProviderError, inline_schema
+from .providers import CAPABILITIES, Provider, ProviderConfig, ProviderError, caps, inline_schema
 
-PROTOCOL = "codeviz-provider/1"
+PROTOCOL = "codeviz-provider/1"          # oldest supported
+PROTOCOLS = ("codeviz-provider/1", "codeviz-provider/1.1")
+LATEST = PROTOCOLS[-1]
 TIMEOUT_S = 45 * 60
 
 
@@ -52,10 +57,12 @@ class PluginInfo:
     error: str = ""                 # set when the plugin failed to load; it is listed but unusable
     command: list[str] = field(default_factory=list)
     env: dict = field(default_factory=dict)
+    protocol: str = PROTOCOL
+    capabilities: list[str] = field(default_factory=list)   # chat agent capabilities it supports
 
     def preset(self) -> dict:
         return {"id": f"plugin:{self.id}", "label": f"{self.label} (plugin)", "kind": "plugin",
-                "plugin": self.id, "base_url": None, "api_key_env": None,
+                "plugin": self.id, "base_url": None, "api_key_env": None, "capabilities": list(self.capabilities),
                 "model": self.models[0] if self.models else "default", "effort": "",
                 "key_optional": True, "note": self.note or f"{self.type} plugin · {self.path}"}
 
@@ -98,8 +105,9 @@ def _load_command(path: Path) -> PluginInfo:
         m = json.loads(path.read_text())
         pid = m.get("id") or pid
         cmd = m.get("command")
-        if m.get("protocol", PROTOCOL) != PROTOCOL:
-            raise ValueError(f"unsupported protocol {m.get('protocol')!r} (expected {PROTOCOL})")
+        proto = m.get("protocol", PROTOCOL)
+        if proto not in PROTOCOLS:
+            raise ValueError(f"unsupported protocol {proto!r} (expected one of {', '.join(PROTOCOLS)})")
         if not (isinstance(cmd, list) and cmd and all(isinstance(c, str) for c in cmd)):
             raise ValueError('"command" must be a non-empty list of strings')
         base = path.parent
@@ -107,9 +115,14 @@ def _load_command(path: Path) -> PluginInfo:
         cmd = [str(base / c) if (base / c).exists() and not os.path.isabs(c) else c for c in cmd]
         return PluginInfo(id=pid, label=m.get("label", pid), type="command", path=str(path),
                           models=list(m.get("models") or ["default"]), note=m.get("note", ""),
-                          command=cmd, env=dict(m.get("env") or {}))
+                          command=cmd, env=dict(m.get("env") or {}), protocol=proto,
+                          capabilities=_declared_caps(m) if proto != PROTOCOL else [])
     except Exception as e:
         return PluginInfo(id=pid, label=pid, type="command", path=str(path), error=f"{type(e).__name__}: {e}")
+
+
+def _declared_caps(m: dict) -> list[str]:
+    return [c for c in (m.get("capabilities") or []) if c in CAPABILITIES]
 
 
 def _import(path: Path):
@@ -128,7 +141,8 @@ def _load_python_meta(path: Path) -> PluginInfo:
             raise ValueError("module must define create(config) -> Provider")
         pid = meta.get("id") or pid
         return PluginInfo(id=pid, label=meta.get("label", pid), type="python", path=str(path),
-                          models=list(meta.get("models") or ["default"]), note=meta.get("note", ""))
+                          models=list(meta.get("models") or ["default"]), note=meta.get("note", ""),
+                          capabilities=_declared_caps(meta))
     except Exception as e:
         return PluginInfo(id=pid, label=pid, type="python", path=str(path), error=f"{type(e).__name__}: {e}")
 
@@ -144,7 +158,24 @@ def make_plugin_provider(cfg: ProviderConfig, plugins: list[PluginInfo]) -> Prov
     provider = _import(Path(info.path)).create(cfg)
     if not isinstance(provider, Provider):
         raise ProviderError(f"Plugin '{info.id}': create() must return a codeviz.llm.Provider")
+    _adapt_chat(provider, info)
     return provider
+
+
+def _adapt_chat(provider: Provider, info: PluginInfo) -> None:
+    """Python plugins written before D-026 have chat() without `capabilities`: call them without
+    it. Plugins that support it only receive the capabilities they declared."""
+    import inspect
+    orig = provider.chat
+    takes_caps = "capabilities" in inspect.signature(orig).parameters
+
+    def chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+        if not takes_caps:
+            return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns)
+        allowed = {k: v for k, v in caps(capabilities).items() if k in info.capabilities}
+        return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns,
+                    capabilities=caps(allowed))
+    provider.chat = chat
 
 
 class CommandProvider(Provider):
@@ -165,15 +196,18 @@ class CommandProvider(Provider):
         except Exception as e:
             raise ProviderError(f"Plugin '{self.info.id}' output did not match {schema.__name__}: {e}") from e
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
-        out = self._run({"op": "chat", "system": system, "workdir": workdir,
-                         "messages": [{"role": m["role"], "content": m["content"]} for m in history]}, emit)
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+        req = {"op": "chat", "system": system, "workdir": workdir,
+               "messages": [{"role": m["role"], "content": m["content"]} for m in history]}
+        if self.info.protocol != PROTOCOL:               # 1.1+: only what the plugin declared
+            req["capabilities"] = caps({k: v for k, v in caps(capabilities).items() if k in self.info.capabilities})
+        out = self._run(req, emit)
         if not isinstance(out.get("text"), str):
             raise ProviderError(f"Plugin '{self.info.id}' returned no 'text' for chat")
         return out["text"]
 
     def _run(self, req: dict, emit) -> dict:
-        req = {"protocol": PROTOCOL, "model": self.cfg.model or "default", "effort": self.cfg.effort, **req}
+        req = {"protocol": self.info.protocol, "model": self.cfg.model or "default", "effort": self.cfg.effort, **req}
         emit(f"Plugin {self.info.label}: {req['op']}")
         env = {**os.environ, **{k: str(v) for k, v in self.info.env.items()}}
         with tempfile.TemporaryDirectory(prefix="codeviz-plugin-") as cwd:

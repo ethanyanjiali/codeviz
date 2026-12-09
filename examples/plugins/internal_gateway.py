@@ -15,6 +15,8 @@ PLUGIN = {
     "label": "Internal LLM gateway (example)",
     "models": ["internal-large", "internal-small"],
     "note": "Example Python plugin: OpenAI-compatible gateway at $INTERNAL_LLM_URL, token $INTERNAL_LLM_TOKEN.",
+    # Chat agent capabilities it supports (D-026): shell works through Codeviz's run_command tool.
+    "capabilities": ["shell"],
 }
 
 

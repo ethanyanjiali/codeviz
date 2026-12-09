@@ -8,6 +8,6 @@ Public API:
 """
 
 from .core import analyze_repo
-from .views import assign_groups, modules_in_scope, outline_for_llm
+from .views import assign_groups, code_highlights, modules_in_scope, outline_for_llm
 
-__all__ = ["analyze_repo", "assign_groups", "modules_in_scope", "outline_for_llm"]
+__all__ = ["analyze_repo", "assign_groups", "code_highlights", "modules_in_scope", "outline_for_llm"]

@@ -1,16 +1,22 @@
-"""Read-only, path-confined tools the LLM uses to read a repository.
+"""Path-confined tools the LLM uses to read a repository (+ an opt-in shell tool).
 
-`RepoTools.run(name, args)` is the single dispatch point handed to
-`Provider.tool_loop`; `TOOL_SPECS` are the provider-neutral tool schemas.
+`RepoTools.run(name, args)` is the single dispatch point handed to `Provider.chat`;
+`TOOL_SPECS` are the provider-neutral read-only tool schemas. `SHELL_SPEC` (run_command) is only
+offered when the user enabled the chat agent's Shell capability (D-026); RepoTools refuses it
+otherwise.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 MAX_READ_LINES = 400
 MAX_HITS = 60
+SHELL_TIMEOUT_S = 120
+SHELL_MAX_OUTPUT = 20_000
 
 TOOL_SPECS = [
     {"name": "list_dir",
@@ -36,10 +42,20 @@ TOOL_SPECS = [
 ]
 
 
+SHELL_SPEC = {
+    "name": "run_command",
+    "description": f"Run a shell command (zsh/bash) with the repository root as the working directory, e.g. "
+                   f"`git log -5 -- path`, `rg pattern`, or running a script. Times out after "
+                   f"{SHELL_TIMEOUT_S}s; output is truncated to {SHELL_MAX_OUTPUT} characters.",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                   "required": ["command"], "additionalProperties": False}}
+
+
 class RepoTools:
-    def __init__(self, index: dict):
+    def __init__(self, index: dict, shell: bool = False):
         self.index = index
         self.repo = Path(index["repo"]).resolve()
+        self.shell = shell
 
     def run(self, name: str, args: dict) -> str:
         if name == "list_dir":
@@ -51,7 +67,23 @@ class RepoTools:
             return self.search(args["pattern"], args.get("path", ""))
         if name == "find_symbol":
             return self.find_symbol(args["name"])
+        if name == "run_command":
+            if not self.shell:
+                raise ValueError("Shell is not enabled for this chat")
+            return self.run_command(args["command"])
         raise ValueError(f"Unknown tool: {name}")
+
+    def run_command(self, command: str) -> str:
+        try:
+            r = subprocess.run(command, shell=True, cwd=self.repo, capture_output=True, text=True,
+                               timeout=SHELL_TIMEOUT_S, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return f"(timed out after {SHELL_TIMEOUT_S}s)"
+        out = (r.stdout + (("\n[stderr]\n" + r.stderr) if r.stderr else "")).strip()
+        if len(out) > SHELL_MAX_OUTPUT:
+            out = out[:SHELL_MAX_OUTPUT] + f"\n… (truncated, {len(out)} chars total)"
+        return f"exit code {r.returncode}\n{out}"
 
     def _safe(self, rel: str) -> Path:
         p = (self.repo / (rel or "").lstrip("/")).resolve()

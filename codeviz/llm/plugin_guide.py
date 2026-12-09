@@ -35,10 +35,13 @@ Put the plugin in: `{plugin_dir}`
 
 ## Acceptance checklist
 
-- [ ] `plugin.json` has a unique `id`, a `label`, `"protocol": "codeviz-provider/1"`, a `command`, `models`.
+- [ ] `plugin.json` has a unique `id`, a `label`, `"protocol": "codeviz-provider/1.1"`, a `command`, `models`,
+      and `"capabilities"` listing what the wrapped agent can do: any of `"web"`, `"mcp"`, `"shell"`.
 - [ ] `structured` returns `{{"ok": true, "output": <object matching the schema>}}` — validate before returning.
-- [ ] `chat` returns `{{"ok": true, "text": "<markdown>"}}` and reads code in `workdir` **read-only**:
-      the wrapped agent must not edit files or run shell commands (disable those tools).
+- [ ] `chat` returns `{{"ok": true, "text": "<markdown>"}}`, reads code in `workdir`, and maps the request's
+      `capabilities` to the agent's tools: web search/fetch only if `web`, its MCP servers only if `mcp`,
+      shell / full access only if `shell`. With all false it must be read-only (no edits, no commands).
+- [ ] `structured` never uses tools beyond reading (no web, MCP or shell).
 - [ ] Exactly one JSON object on stdout (last line); progress/logs go to stderr only.
 - [ ] Failures return `{{"ok": false, "error": "..."}}` (or exit non-zero) — never hang; respect timeouts.
 - [ ] Optional: include `"model"` (the model that answered) in responses.
@@ -74,13 +77,13 @@ Run from inside your plugin folder (replace `adapter.py` with your command):
 
 ```sh
 # structured
-echo '{{"protocol":"codeviz-provider/1","op":"structured","model":"default","effort":null,
+echo '{{"protocol":"codeviz-provider/1.1","op":"structured","model":"default","effort":null,
  "system":"Reply in JSON.","user":"Say hi","schema":{{"type":"object","properties":{{"msg":{{"type":"string"}}}},
  "required":["msg"],"additionalProperties":false}}}}' | python3 adapter.py
 
 # chat (point workdir at any local repository)
-echo '{{"protocol":"codeviz-provider/1","op":"chat","model":"default","effort":null,
- "system":"You explain code.","workdir":"'"$PWD"'",
+echo '{{"protocol":"codeviz-provider/1.1","op":"chat","model":"default","effort":null,
+ "system":"You explain code.","workdir":"'"$PWD"'","capabilities":{{"web":false,"mcp":false,"shell":false}},
  "messages":[{{"role":"user","content":"What does this folder contain? One sentence."}}]}}' | python3 adapter.py
 ```
 

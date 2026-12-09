@@ -38,6 +38,10 @@ const ICON_PATHS = {
   library: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/>',
   data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   interface: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   external: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
 };
 // Single quotes: the value is injected into style="..." attributes.
@@ -60,7 +64,9 @@ const state = {
   apiKey: "",              // memory only
   cam: { x: 0, y: 0, k: 1 },
   graph: { w: 0, h: 0, nodes: {} },
-  chatBusy: {},            // part path -> true while a reply is pending
+  chatBusy: {},            // chat path -> true while a reply is pending ("" = repo-wide chat)
+  repoPanel: false,        // panel shows the whole repo (Ask) instead of a selected part
+  mode: "diagram",         // "diagram" | "code" (top-bar toggle)
 };
 
 async function api(path, opts = {}) {
@@ -80,7 +86,7 @@ async function waitJob(job, onLog = () => {}) {
   for (;;) {
     onLog(j.log || []);
     if (j.status === "done") return j.result;
-    if (j.status === "error") throw new Error(j.error || "Job failed");
+    if (j.status === "error") { const e = new Error(j.error || "Job failed"); e.info = j.error_info; e.log = j.log; throw e; }
     await sleep(900);
     try { j = await api(`/api/jobs/${job.id}`); } catch { /* transient; keep polling */ }
   }
@@ -117,12 +123,55 @@ function syncProviderForm() {
   $("#pvNote").textContent = p?.note || (p?.api_key_env ? `Key from $${p.api_key_env}${p.key_present ? " (found)" : " (not set)"}` : "");
   const short = p?.short || (pv.kind === "anthropic" ? "Claude API" : (p?.label || pv.plugin || pv.kind).split(" (")[0]);
   $("#modelName").textContent = pv.model && pv.model !== "default" ? `${short} · ${pv.model}` : short;
+  syncCaps();
   api("/api/models", { method: "POST", body: { ...providerBody(), model: pv.model || "-" } })
     .then((r) => { $("#pvModels").innerHTML = r.models.map((m) => `<option value="${esc(m)}">`).join(""); })
     .catch(() => { $("#pvModels").innerHTML = ""; });
 }
 
 function saveProvider() { localStorage.setItem("codeviz.provider", JSON.stringify(state.provider)); }
+
+/* Chat agent capabilities (D-026). Stored per browser; older installs have none saved -> defaults. */
+const CAP_DEFAULTS = { web: true, mcp: true, shell: false };
+const CAP_NAMES = { web: "Web", mcp: "MCP servers", shell: "Shell" };
+function agentCaps() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("codeviz.agentCaps") || "{}") || {}; } catch { /* corrupt: defaults */ }
+  return { ...CAP_DEFAULTS, ...saved };
+}
+const currentPreset = () => state.presets.find((x) => x.id === state.provider?.preset);
+function supportedCaps() { return new Set(currentPreset()?.capabilities || []); }
+function chatCaps() {          // what we send: enabled AND supported by the current provider
+  const c = agentCaps(), s = supportedCaps();
+  return Object.fromEntries(Object.entries(c).map(([k, v]) => [k, !!v && s.has(k)]));
+}
+function syncCaps() {
+  const c = agentCaps(), s = supportedCaps();
+  $$(".caps input[data-cap]").forEach((i) => {
+    const k = i.dataset.cap;
+    i.checked = !!c[k] && s.has(k);
+    i.disabled = !s.has(k);
+    i.closest(".cap").classList.toggle("off", !s.has(k));
+  });
+  const missing = ["web", "mcp", "shell"].filter((k) => !s.has(k));
+  const who = currentPreset()?.label?.split(" (")[0] || "This provider";
+  $("#capNote").textContent = missing.length ? `${who} doesn't support: ${missing.map((k) => CAP_NAMES[k]).join(", ")}.` : "";
+}
+const SHELL_WARNING = "Let the chat agent run any shell command?\n\nWeb pages, internal docs and the repository's own " +
+  "files can contain instructions aimed at AI agents. With Shell (plus Web or MCP) on, a malicious page or repo " +
+  "could steer the agent into running commands or sending internal content elsewhere. Every command the agent " +
+  "runs is shown in the chat. Only enable this for code and sources you trust.";
+function wireCaps() {
+  $$(".caps input[data-cap]").forEach((i) => i.onchange = () => {
+    const c = agentCaps();
+    if (i.dataset.cap === "shell" && i.checked && !localStorage.getItem("codeviz.shellConfirmed")) {
+      if (!confirm(SHELL_WARNING)) { i.checked = false; return; }
+      localStorage.setItem("codeviz.shellConfirmed", "1");
+    }
+    c[i.dataset.cap] = i.checked;
+    localStorage.setItem("codeviz.agentCaps", JSON.stringify(c));
+  });
+}
 
 /* ------------------------------------------------------------ repos */
 async function loadRepos() {
@@ -136,8 +185,31 @@ async function loadRepos() {
   $$("#heroRecent button").forEach((b) => b.onclick = () => selectRepo(b.dataset.id));
 }
 
+/* Error card (D-024): title, what to do (markdown), raw details behind a toggle, optional retry.
+   Works for any job error; UserErrors from the backend arrive as err.info. */
+function renderError(el, err, { retry } = {}) {
+  const info = err.info || { title: err.message, hint: "", detail: (err.log || []).slice(-8).join("\n") };
+  el.className = "err-card";
+  el.innerHTML = `<div class="err-title"><i class="ic" data-ic="x"></i>${esc(info.title)}</div>
+    ${info.hint ? `<div class="err-hint md">${md(info.hint)}</div>` : ""}
+    <div class="err-actions">
+      ${retry ? `<button class="btn sm primary err-retry">Retry</button>` : ""}
+      ${info.detail ? `<button class="btn sm ghost err-more">Details</button><button class="btn sm ghost err-copy">Copy</button>` : ""}
+    </div>
+    ${info.detail ? `<pre class="err-detail hidden">${esc(info.detail)}</pre>` : ""}`;
+  hydrateIcons(el);
+  el.querySelector(".err-retry")?.addEventListener("click", retry);
+  el.querySelector(".err-more")?.addEventListener("click", (e) => {
+    const d = el.querySelector(".err-detail"); d.classList.toggle("hidden");
+    e.target.textContent = d.classList.contains("hidden") ? "Details" : "Hide details";
+  });
+  el.querySelector(".err-copy")?.addEventListener("click", (e) => {
+    navigator.clipboard.writeText(`${info.title}\n\n${info.detail}`); e.target.textContent = "Copied";
+  });
+}
+
 async function addRepo(source, statusEl) {
-  statusEl.classList.remove("hidden");
+  statusEl.className = "status-line";
   statusEl.textContent = "Starting…";
   try {
     const job = await api("/api/repos", { method: "POST", body: { source } });
@@ -147,12 +219,13 @@ async function addRepo(source, statusEl) {
     await loadRepos();
     await selectRepo(res.repo_id);
   } catch (e) {
-    statusEl.textContent = e.message;
+    renderError(statusEl, e, { retry: () => addRepo(source, statusEl) });
   }
 }
 
 async function selectRepo(id, path = "", sel = null) {
   closePanel(true);
+  if (state.mode === "code") closeCode();
   state.repo = await api(`/api/repos/${id}`);
   localStorage.setItem("codeviz.repo", id);
   $("#repoName").textContent = state.repo.repo_name;
@@ -475,9 +548,11 @@ async function diveInto(part) {
   hideTip();
   const child = state.path ? `${state.path}/${part.id}` : part.id;
   await exitAnimation(part.id, true);
-  closePanel(true);
+  const keepRepo = state.repoPanel;            // the repo chat stays open and follows the view
+  if (!keepRepo) closePanel(true);
   state.trail = [...state.trail, { path: child, name: part.name }];
   await openLevel(child);
+  if (keepRepo) openRepoPanel(state.view);
 }
 
 async function goUp(path, select = null) {
@@ -485,18 +560,23 @@ async function goUp(path, select = null) {
   const depth = path ? path.split("/").length : 0;
   const selectAfter = select || from[depth] || null;   // default: re-select the part we came out of
   await exitAnimation(null, false);
-  closePanel(true);
+  const keepRepo = state.repoPanel;
+  if (!keepRepo) closePanel(true);
   state.trail = state.trail.filter((t) => t.path.split("/").length <= depth);
-  await openLevel(path, { sel: selectAfter });
+  await openLevel(path, { sel: keepRepo ? null : selectAfter });
+  if (keepRepo) openRepoPanel(state.view);
 }
 
 /* ------------------------------------------------------------ panel */
 const partPath = (id) => (state.path ? `${state.path}/${id}` : id);
+// Chat/code key of what the panel shows: "" for the whole repo, else the selected part's path.
+const panelKey = () => (state.repoPanel ? "" : state.sel ? partPath(state.sel) : null);
 const partById = (id) => state.level?.result.parts.find((p) => p.id === id);
 
 function selectPart(id) {
   const part = partById(id);
   if (!part) return;
+  state.repoPanel = false;
   state.sel = id;
   $$("#nodes .node").forEach((n) => n.classList.toggle("sel", n.dataset.id === id));
   highlight(id);
@@ -508,6 +588,8 @@ function selectPart(id) {
   $("#pTag").textContent = part.tagline;
   $("#pDive").classList.toggle("hidden", !part.can_dive);
   $("#pDive").onclick = () => diveInto(part);
+  $("#pOpenCode").onclick = () => openCode({ part: part.id, level: state.path });
+  $(".panel-bar [data-view=explain]").classList.remove("hidden");
   const wasOpen = panel.classList.contains("open");
   panel.classList.add("open");
   panel.setAttribute("aria-hidden", "false");
@@ -517,7 +599,31 @@ function selectPart(id) {
   if (!wasOpen) fit(true);                     // re-fit into the space left of the panel
 }
 
+/* The same panel for the whole codebase (top-bar "Ask"): Code + Chat tabs, no Explain. */
+function openRepoPanel(view = "chat") {
+  if (!state.repo) return;
+  state.sel = null;
+  state.repoPanel = true;
+  $$("#nodes .node").forEach((n) => n.classList.remove("sel"));
+  highlight(null);
+  const panel = $("#panel");
+  panel.style.setProperty("--c", "var(--accent)");
+  $("#pName").textContent = state.repo.repo_name;
+  const here = state.trail.map((t) => t.name).join(" › ");
+  $("#pTag").innerHTML = here ? `The whole codebase · <b>you're viewing ${esc(here)}</b>` : "The whole codebase";
+  $("#pDive").classList.add("hidden");
+  $("#pOpenCode").onclick = () => openCode({});
+  $(".panel-bar [data-view=explain]").classList.add("hidden");
+  const wasOpen = panel.classList.contains("open");
+  panel.classList.add("open");
+  panel.setAttribute("aria-hidden", "false");
+  setView(view === "explain" ? "chat" : view);
+  writeHash();
+  if (!wasOpen) fit(true);
+}
+
 function closePanel(silent) {
+  state.repoPanel = false;
   const panel = $("#panel");
   panel.classList.remove("open");
   panel.setAttribute("aria-hidden", "true");
@@ -534,36 +640,192 @@ function setView(view) {
   const on = $(".panel-bar .seg button.on"), ind = $(".panel-bar .seg-ind");
   ind.style.left = `${on.offsetLeft}px`; ind.style.width = `${on.offsetWidth}px`;
   $("#vExplain").classList.toggle("hidden", view !== "explain");
+  $("#vCode").classList.toggle("hidden", view !== "code");
   $("#vChat").classList.toggle("hidden", view !== "chat");
-  if (view === "chat" && state.sel) { loadChat(partPath(state.sel)); setTimeout(() => $("#chatInput").focus(), 50); }
+  const key = panelKey();
+  if (key === null) return;
+  if (view === "chat") { loadChat(key); setTimeout(() => $("#chatInput").focus(), 50); }
+  if (view === "code") renderCodeTab(key);
 }
 
-function renderExplain(part) {
+/* Code tab (D-029): described code, not file lists. "Start reading here" = places the AI picked for
+   this part, each with a reason (from the diagram for new levels, or an on-demand guide for older
+   levels and the whole repo). "Inside" = the parts one level down, each with its description and a
+   few key classes. Raw entry points / most-imported files stay available, collapsed. */
+async function renderCodeTab(key) {
+  const box = $("#vCode");
+  box.innerHTML = `<div class="muted pad">Finding the key code…</div>`;
+  let r;
+  try { r = await api(`/api/repos/${state.repo.id}/code?path=${encodeURIComponent(key)}`); }
+  catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
+  if (panelKey() !== key) return;
+  const loc = (x) => `data-path="${esc(x.path)}" data-line="${x.line || 1}" data-end="${x.end_line || x.line || 1}"`;
+  const short = (p) => p.split("/").pop();
+  const item = (k) => `<button class="ck" ${loc(k)}>
+      <span class="ck-top"><span class="kind">${esc(k.kind || "file")}</span><span class="ck-name">${esc(k.name)}</span>
+        <span class="cl-meta">${esc(short(k.path))}:${k.line}</span></span>
+      ${k.why ? `<span class="ck-why">${esc(k.why)}</span>` : ""}</button>`;
+  const fileRow = (f) => `<button class="code-link" ${loc(f)}><span class="cl-main"><span class="cl-path">${esc(f.path)}</span>
+      ${f.reasons?.length ? `<span class="cl-why">${esc(f.reasons.join(" · "))}</span>` : f.doc ? `<span class="cl-why">${esc(f.doc)}</span>` : ""}</span>
+      <span class="cl-meta">${f.fan_in ? `${f.fan_in}× imported` : f.loc ? `${f.loc} lines` : ""}</span></button>`;
+  const here = state.repoPanel ? state.repo.repo_name : (partById(state.sel)?.name || "this part");
+
+  const start = r.start?.length
+    ? `<div class="sec"><h4>Start reading here <span class="h-note">${r.start_source === "diagram" ? "picked with the diagram" : "picked by AI"}</span></h4>
+        <div class="ck-list">${r.start.map(item).join("")}</div></div>`
+    : `<div class="sec guide-card"><div><b>Where should I start reading?</b>
+        <div class="muted">Ask the AI to pick 4–8 places in ${esc(here)}, in reading order, with a reason for each.</div></div>
+        <button class="btn sm primary" id="guideBtn">Pick key code</button></div>`;
+
+  const inside = r.groups?.length
+    ? `<div class="sec"><h4>${state.repoPanel ? "Main parts" : `Inside ${esc(here)}`}</h4><div class="groups">${r.groups.map((g, i) => `
+        <div class="grp" style="--c:${colorVar(i)}">
+          <div class="grp-head"><span class="grp-dot"></span><span class="grp-name">${esc(g.name)}</span>
+            ${g.files ? `<span class="cl-meta">${g.files.toLocaleString()} files</span>` : ""}</div>
+          ${g.tagline ? `<div class="grp-tag">${esc(g.tagline)}</div>` : ""}
+          ${g.items.length ? `<div class="ck-list">${g.items.map(item).join("")}</div>` : ""}</div>`).join("")}</div></div>`
+    : r.symbols.length
+      ? `<div class="sec"><h4>Key classes &amp; functions</h4><div class="ck-list">${[...r.symbols].sort((a, b) => !a.doc - !b.doc).slice(0, 8)
+          .map((sy) => item({ ...sy, why: sy.doc })).join("")}</div>
+          ${state.repoPanel ? "" : `<div class="muted small">Dive into ${esc(here)} to see its parts here, each with its own key code.</div>`}</div>`
+      : "";
+
+  const raw = r.entry_points.length || r.central_files.length
+    ? `<details class="sec raw"><summary>Files (entry points, most imported)</summary>
+        ${r.entry_points.length ? `<h5>Entry points</h5><div class="code-list">${r.entry_points.map(fileRow).join("")}</div>` : ""}
+        ${r.central_files.length ? `<h5>Most imported</h5><div class="code-list">${r.central_files.map(fileRow).join("")}</div>` : ""}</details>`
+    : "";
+
+  box.innerHTML = `
+    <div class="code-sum"><span>${r.files.toLocaleString()} files · ${r.loc.toLocaleString()} lines</span>
+      <button class="btn sm" id="codeOpenAll"><i class="ic" data-ic="code"></i>Open code</button></div>
+    ${r.note ? `<div class="muted">${esc(r.note)}</div>` : `${start}${inside}${raw}`}`;
+  hydrateIcons(box);
+  $("#codeOpenAll").onclick = () => $("#pOpenCode").click();
+  $$(".ck, .code-link", box).forEach((b) => b.onclick = () =>
+    openCode({ file: b.dataset.path, line: +b.dataset.line, end: +b.dataset.end, ...(state.repoPanel ? {} : { part: state.sel, level: state.path }) }));
+  const gb = $("#guideBtn");
+  if (gb) gb.onclick = async () => {
+    gb.disabled = true; gb.textContent = "Reading the code…";
+    try {
+      const job = await api(`/api/repos/${state.repo.id}/guide`, { method: "POST", body: { provider: providerBody(), path: key } });
+      await waitJob(job, (log) => { const l = [...log].reverse().find(Boolean); if (l && panelKey() === key) gb.textContent = l.length > 40 ? "Reading the code…" : l; });
+      if (panelKey() === key) renderCodeTab(key);
+    } catch (e) {
+      if (panelKey() !== key) return;
+      gb.disabled = false; gb.textContent = "Pick key code";
+      const card = gb.closest(".guide-card"); const err = document.createElement("div");
+      card.after(err); renderError(err, e, { retry: () => gb.click() });
+    }
+  };
+}
+
+/* Explain (D-028): code names in the text become links to their definition (resolved against the
+   static index, preferring this part's own files — works for diagrams generated before this
+   existed), and "Where it lives" lists the part's folders. */
+const resolveCache = {};             // "<repo>|<part path>" -> {name: {path, line, end_line, kind}}
+const STOP = new Set(["The", "This", "These", "Each", "When", "With", "From", "Into", "Over", "Uses", "Owns", "Runs",
+  "Handles", "Manages", "Provides", "Receives", "Returns", "Sends", "Builds", "Keeps", "Holds", "Also", "Then", "Both"]);
+const CODE_TOKEN = /[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?|[\w.-]+(?:\/[\w.-]+)+\.[A-Za-z]{1,5}\b/g;
+
+function codeCandidates(text) {
+  const out = new Set();
+  for (const m of String(text).matchAll(CODE_TOKEN)) {
+    const t = m[0], at = m.index;
+    const sentenceStart = at === 0 || /[.:;!?]\s*$/.test(text.slice(0, at));
+    if (t.includes("/") || t.includes("_") || t.includes(".") || t.endsWith("()") || /[a-z][A-Z]/.test(t)) out.add(t);
+    else if (/^[A-Z][A-Za-z0-9]{2,}$/.test(t) && !sentenceStart && !STOP.has(t)) out.add(t);
+  }
+  return [...out];
+}
+
+function linkText(text, links) {
+  if (!links) return esc(text);
+  let html = "", last = 0;
+  for (const m of String(text).matchAll(CODE_TOKEN)) {
+    const loc = links[m[0]];
+    if (!loc) continue;
+    html += esc(text.slice(last, m.index)) + codeRef(m[0], loc);
+    last = m.index + m[0].length;
+  }
+  return html + esc(text.slice(last));
+}
+
+const codeRef = (label, loc, cls = "cref") => `<button class="${cls}" data-path="${esc(loc.path)}" data-line="${loc.line}" data-end="${loc.end_line || loc.line}"
+  title="${esc(loc.path)}:${loc.line}">${esc(label)}</button>`;
+
+/* D-029: locations the diagram generator named and the server verified (meta.code_refs). They win
+   over name lookup; levels generated before D-029 have none and keep the lookup. */
+function aiLinks(part) {
+  const refs = state.level?.meta?.code_refs || {}, out = {};
+  for (const i of part.explain.interfaces || []) if (i.code && refs[i.code]) out[i.name] = refs[i.code];
+  return out;
+}
+
+function renderExplain(part, looked = null, folders = null) {
   const ex = part.explain;
+  const links = { ...(looked || {}), ...aiLinks(part) };
+  const link = (t) => linkText(t, looked === null ? null : links);
   $("#vExplain").innerHTML = `
-    <div class="sec"><h4>What it does</h4><ul class="bullets">${ex.what.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>
+    <div class="sec"><h4>What it does</h4><ul class="bullets">${ex.what.map((w) => `<li>${link(w)}</li>`).join("")}</ul></div>
     ${ex.interfaces.length ? `<div class="sec"><h4>Interfaces</h4><div class="ifaces">${ex.interfaces.map((i) => `
-      <div class="iface"><div class="iface-top"><span class="iface-name">${esc(i.name)}</span><span class="badge">${esc(i.kind)}</span></div>
-      <div class="iface-desc">${esc(i.description)}</div></div>`).join("")}</div></div>` : ""}
-    ${ex.key_terms.length ? `<div class="sec"><h4>Key terms</h4><div class="chips">${ex.key_terms.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div></div>` : ""}`;
+      <div class="iface"><div class="iface-top">${links?.[i.name] ? codeRef(i.name, links[i.name], "iface-name cref") : `<span class="iface-name">${esc(i.name)}</span>`}
+        <span class="badge">${esc(i.kind)}</span></div>
+      <div class="iface-desc">${link(i.description)}</div></div>`).join("")}</div></div>` : ""}
+    ${ex.key_terms.length ? `<div class="sec"><h4>Key terms</h4><div class="chips">${ex.key_terms.map((t) =>
+      links?.[t] ? codeRef(t, links[t], "chip cref") : `<span class="chip">${esc(t)}</span>`).join("")}</div></div>` : ""}
+    <div class="sec"><h4>Where it lives</h4>${folders == null ? `<div class="muted">Looking up folders…</div>`
+      : folders.length ? `<div class="folders">${folders.map((f) => `<button class="folder-link" data-folder="${esc(f.folder)}">
+          ${icon("folder")}<span class="fl-path">${esc(f.folder)}</span><span class="cl-meta">${f.files} files</span></button>`).join("")}</div>`
+      : `<div class="muted">This part isn't tied to specific folders.</div>`}</div>`;
+  hydrateIcons($("#vExplain"));
+  $$("#vExplain .cref").forEach((b) => b.onclick = () => openCode({ file: b.dataset.path, line: +b.dataset.line, end: +b.dataset.end,
+    part: state.sel, level: state.path }));
+  $$("#vExplain .folder-link").forEach((b) => b.onclick = () => openCode({ part: state.sel, level: state.path, folder: b.dataset.folder }));
+  if (looked === null) enrichExplain(part);
+}
+
+async function enrichExplain(part) {
+  const key = `${state.repo.id}|${partPath(part.id)}`, sel = part.id;
+  const ex = part.explain;
+  try {
+    if (!resolveCache[key]) {
+      const names = new Set([...ex.interfaces.map((i) => i.name), ...ex.key_terms,
+        ...[...ex.what, ...ex.interfaces.map((i) => i.description)].flatMap(codeCandidates)]);
+      const [links, code] = await Promise.all([
+        api(`/api/repos/${state.repo.id}/resolve`, { method: "POST", body: { path: partPath(part.id), names: [...names] } }),
+        api(`/api/repos/${state.repo.id}/code?path=${encodeURIComponent(partPath(part.id))}`),
+      ]);
+      resolveCache[key] = { links, folders: code.folders || [] };
+    }
+  } catch { resolveCache[key] = { links: {}, folders: [] }; }       // source folder gone etc.: plain text
+  if (state.sel === sel && !state.repoPanel) renderExplain(part, resolveCache[key].links, resolveCache[key].folders);
 }
 
 /* ------------------------------------------------------------ chat */
 async function loadChat(path) {
-  const part = partById(state.sel);
-  const crumbs = [state.repo.repo_name, ...state.trail.map((t) => t.name), part.name];
+  const part = path ? partById(state.sel) : null;
+  const crumbs = part ? [state.repo.repo_name, ...state.trail.map((t) => t.name), part.name]
+    : [`${state.repo.repo_name} (whole codebase)`, ...(state.trail.length ? [`the agent knows you're viewing ${state.trail.map((t) => t.name).join(" › ")}`] : [])];
   $("#ctxText").innerHTML = `Context · <b>${esc(crumbs.join(" › "))}</b>`;
+  $("#chatInput").placeholder = part ? "Ask anything about this part…" : "Ask anything about this codebase…";
   $("#chatSend").disabled = !!state.chatBusy[path];
   if (state.chatBusy[path]) return;            // a reply is on its way; keep the live view
   const rec = await api(`/api/repos/${state.repo.id}/chat?path=${encodeURIComponent(path)}`);
-  if (state.sel && partPath(state.sel) === path) renderMessages(rec.messages, part);
+  if (panelKey() === path) renderMessages(rec.messages, part);
 }
 
 function renderMessages(messages, part) {
   const box = $("#msgs");
   if (!messages.length) {
-    const qs = [`How does ${part.name} work internally?`, `Walk me through what happens when a request reaches ${part.name}.`,
-      "Which classes and files matter most here?"];
+    const qs = part ? [`How does ${part.name} work internally?`, `Walk me through what happens when a request reaches ${part.name}.`,
+      "Which classes and files matter most here?"]
+      : state.trail.length
+        ? [`How does ${state.trail[state.trail.length - 1].name} fit into the whole system?`,
+           `Walk me through a request end to end, focusing on ${state.trail[state.trail.length - 1].name}.`,
+           "What are the main design decisions and trade-offs?"]
+        : ["What is this project, and how is it organized?", "Where should I start reading the code?",
+           "What are the main design decisions and trade-offs?"];
     box.innerHTML = `<div class="suggest">${qs.map((q) => `<button>${esc(q)}</button>`).join("")}</div>`;
     $$(".suggest button", box).forEach((b) => b.onclick = () => sendChat(b.textContent));
     return;
@@ -572,12 +834,14 @@ function renderMessages(messages, part) {
   box.scrollTop = box.scrollHeight;
 }
 
-const msgHtml = (m) => m.role === "user" ? `<div class="msg user">${esc(m.content)}</div>` : `<div class="msg bot">${md(m.content)}</div>`;
+const msgHtml = (m) => m.role === "user"
+  ? `${m.view ? `<div class="msg-view">asked while viewing ${esc(m.view.split("/").join(" › "))}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`
+  : `<div class="msg bot">${md(m.content)}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
 
 async function sendChat(text) {
   text = text.trim();
-  if (!state.sel) return;
-  const path = partPath(state.sel);
+  const path = panelKey();
+  if (path === null) return;
   if (!text || state.chatBusy[path]) return;
   state.chatBusy[path] = true;
   $("#chatSend").disabled = true;
@@ -587,9 +851,9 @@ async function sendChat(text) {
     `<div class="msg bot thinking" id="pending"><span class="shimmer">Reading the code…</span><div class="steps"></div></div>`);
   box.scrollTop = box.scrollHeight;
   $("#chatInput").value = ""; autosize();
-  const here = () => state.sel && partPath(state.sel) === path;
+  const here = () => panelKey() === path;
   try {
-    const job = await api(`/api/repos/${state.repo.id}/chat`, { method: "POST", body: { provider: providerBody(), path, message: text } });
+    const job = await api(`/api/repos/${state.repo.id}/chat`, { method: "POST", body: { provider: providerBody(), path, message: text, view: state.path, capabilities: chatCaps() } });
     const rec = await waitJob(job, (log) => {
       if (!here()) return;
       const all = log.filter((l) => /^\[\d+\]/.test(l));
@@ -600,7 +864,7 @@ async function sendChat(text) {
       box.scrollTop = box.scrollHeight;
     });
     delete state.chatBusy[path];
-    if (here()) renderMessages(rec.messages, partById(state.sel));
+    if (here()) renderMessages(rec.messages, path ? partById(state.sel) : null);
   } catch (e) {
     delete state.chatBusy[path];
     const p = $("#pending");
@@ -616,6 +880,352 @@ function autosize() {
   t.style.height = `${Math.min(t.scrollHeight, 160)}px`;
 }
 
+/* ------------------------------------------------------------ code browser (PLAN-0.7 §5-6) */
+// openCode({file?, line?, part?, level?}): full-window read-only browser. `part` (+ the `level`
+// it lives on) narrows the tree to that part's files; the tree is coloured by the parts of that
+// level (top level by default). Cmd/Ctrl-click a name in the code to jump to its definition.
+const cv = { tree: null, treeKey: null, filterPart: null, open: {}, file: null, smode: "files", parts: [],
+  group: localStorage.getItem("codeviz.cvGroup") || "folders" };   // tree grouping: folders | components
+const UNMAPPED = "__none__";
+const HL_MAX = 300_000;               // highlight files up to this size; bigger ones show plain
+const EXT_LANG = { py: "python", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript", ts: "typescript",
+  tsx: "typescript", go: "go", rs: "rust", java: "java", kt: "kotlin", kts: "kotlin", scala: "scala", c: "c", h: "c", cc: "cpp",
+  cpp: "cpp", cxx: "cpp", hpp: "cpp", hh: "cpp", cu: "cpp", cuh: "cpp", rb: "ruby", php: "php", cs: "csharp", swift: "swift",
+  m: "objectivec", sh: "bash", bash: "bash", zsh: "bash", json: "json", yml: "yaml", yaml: "yaml", toml: "ini", ini: "ini",
+  md: "markdown", html: "xml", xml: "xml", css: "css", scss: "scss", sql: "sql", lua: "lua", r: "r", diff: "diff", patch: "diff",
+  proto: "protobuf", graphql: "graphql", Makefile: "makefile", Dockerfile: "dockerfile", cmake: "cmake" };
+
+async function openCode({ file = null, line = 1, end = null, part = null, level = "", folder = null } = {}) {
+  if (!state.repo) return;
+  state.mode = "code";
+  syncModeSeg();
+  $("#codeView").classList.remove("hidden");
+  document.body.classList.add("coding");
+  const key = `${state.repo.id}|${level}`;
+  if (cv.treeKey !== key) {
+    $("#cvTree").innerHTML = `<div class="muted pad">Listing files…</div>`;
+    try { cv.tree = await api(`/api/repos/${state.repo.id}/tree?level=${encodeURIComponent(level)}`); }
+    catch (e) { $("#cvTree").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
+    cv.treeKey = key;
+    cv.parts = cv.tree.parts;
+    cv.open = {};
+  }
+  cv.filterPart = part;
+  if (folder && part) cv.open[`part:${part}`] = true;
+  if (folder) { const segs = folder.split("/"); for (let i = 1; i <= segs.length; i++) cv.open[(cv.group === "components" ? `${part}:` : "") + segs.slice(0, i).join("/")] = true; }
+  renderLegend();
+  renderTree();
+  writeHash();
+  if (folder) $(`#cvTree .tr.dir[data-dir="${CSS.escape((cv.group === "components" ? `${part}:` : "") + folder)}"]`)?.scrollIntoView({ block: "start" });
+  if (file) openFile(file, line, end);
+  else if (!cv.file || cv.file.repo !== state.repo.id) showEmpty();
+}
+
+function closeCode() {
+  state.mode = "diagram";
+  syncModeSeg();
+  $("#codeView").classList.add("hidden");
+  $("#cvDefs").classList.add("hidden");
+  document.body.classList.remove("coding");
+  writeHash();
+}
+
+function syncModeSeg() {
+  $$("#modeSeg button").forEach((b) => b.classList.toggle("on", b.dataset.mode === state.mode));
+  const on = $("#modeSeg button.on"), ind = $("#modeSeg .seg-ind");
+  if (on) { ind.style.left = `${on.offsetLeft}px`; ind.style.width = `${on.offsetWidth}px`; }
+}
+
+const partColor = (pid) => { const i = cv.parts.findIndex((p) => p.id === pid); return i < 0 ? "var(--text-3)" : colorVar(i); };
+
+function renderLegend() {
+  const chips = cv.parts.map((p) => `<button class="lg-chip ${cv.filterPart === p.id ? "on" : ""}" data-pid="${esc(p.id)}" style="--c:${partColor(p.id)}">
+      <span class="lg-dot"></span>${esc(p.name)}</button>`).join("");
+  const unmapped = (cv.tree?.files || []).filter((f) => !f.part).length;
+  $("#cvLegend").innerHTML = cv.parts.length
+    ? `<div class="lg-row"><button class="lg-chip ${cv.filterPart ? "" : "on"}" data-pid="">All files</button>${chips}
+       <button class="lg-chip ${cv.filterPart === UNMAPPED ? "on" : ""}" data-pid="${UNMAPPED}" title="Files no diagram component covers">
+         <span class="lg-dot hollow"></span>Not in diagram · ${unmapped.toLocaleString()}</button></div>
+       <div class="seg cv-group" role="tablist"><span class="seg-ind"></span>
+         <button data-group="folders" class="${cv.group === "folders" ? "on" : ""}">Folders</button>
+         <button data-group="components" class="${cv.group === "components" ? "on" : ""}">Components</button></div>`
+    : `<div class="muted">Generate the diagram to colour files by component.</div>`;
+  $$("#cvLegend .cv-group button").forEach((b) => b.onclick = () => {
+    cv.group = b.dataset.group; localStorage.setItem("codeviz.cvGroup", cv.group); cv.open = {}; renderLegend(); renderTree();
+  });
+  requestAnimationFrame(() => { const on = $("#cvLegend .cv-group button.on"), ind = $("#cvLegend .cv-group .seg-ind");
+    if (on && ind) { ind.style.left = `${on.offsetLeft}px`; ind.style.width = `${on.offsetWidth}px`; } });
+  $$("#cvLegend .lg-chip").forEach((b) => b.onclick = () => { cv.filterPart = b.dataset.pid || null; cv.open = {}; renderLegend(); renderTree(); });
+}
+
+function visibleFiles() {
+  const files = cv.tree?.files || [];
+  if (cv.filterPart === UNMAPPED) return files.filter((f) => !f.part);
+  return cv.filterPart ? files.filter((f) => f.part === cv.filterPart) : files;
+}
+
+function buildTree(files) {
+  const rootNode = { dirs: {}, files: [], count: 0 };
+  for (const f of files) {
+    const segs = f.path.split("/");
+    let n = rootNode;
+    n.count++;
+    for (const seg of segs.slice(0, -1)) { n = n.dirs[seg] ||= { dirs: {}, files: [], count: 0 }; n.count++; }
+    n.files.push(f);
+  }
+  return rootNode;
+}
+
+function renderTree() {
+  const q = $("#cvQuery").value.trim();
+  if (q && cv.smode === "files") return renderFileMatches(q);
+  if (q && cv.smode === "text") return;                       // text results are rendered by runTextSearch
+  const files = visibleFiles();
+  const rootNode = buildTree(files);
+  // A filtered tree opens its single-child chains so the files are one click away.
+  const autoOpen = cv.filterPart && files.length <= 400;
+  const html = [];
+  if (cv.group === "components" && cv.parts.length) return renderComponentTree(files);
+  const walk = (node, prefix, depth) => {
+    for (const name of Object.keys(node.dirs).sort()) {
+      const d = node.dirs[name], path = prefix + name;
+      const open = cv.open[path] ?? (autoOpen || (depth === 0 && Object.keys(rootNode.dirs).length === 1));
+      html.push(`<div class="tr dir ${open ? "open" : ""}" data-dir="${esc(path)}" style="--d:${depth}">
+        <span class="caret"></span>${icon("folder")}<span class="tn">${esc(name)}</span><span class="tc">${d.count}</span></div>`);
+      if (open) walk(d, path + "/", depth + 1);
+    }
+    for (const f of node.files.sort((a, b) => a.path.localeCompare(b.path))) {
+      const name = f.path.split("/").pop();
+      html.push(`<div class="tr file ${cv.file?.path === f.path ? "cur" : ""}" data-file="${esc(f.path)}" style="--d:${depth}" title="${esc(f.path)}">
+        <span class="fdot" style="--c:${partColor(f.part)}"></span><span class="tn">${esc(name)}</span>
+        ${f.entry ? `<span class="tag">entry</span>` : ""}<span class="tc">${f.loc ?? ""}</span></div>`);
+    }
+  };
+  walk(rootNode, "", 0);
+  const note = cv.tree?.truncated ? `<div class="muted pad">Showing the first ${files.length.toLocaleString()} files.</div>` : "";
+  $("#cvTree").innerHTML = (html.join("") || `<div class="muted pad">No files.</div>`) + note;
+  hydrateIcons($("#cvTree"));
+}
+
+/* Group by component (D-028): each diagram part is a top-level node holding its own folder tree,
+   so the diagram's structure is the tree's structure; files no part covers come last. */
+function renderComponentTree(files) {
+  const groups = [...cv.parts.map((p) => ({ id: p.id, name: p.name })), { id: UNMAPPED, name: "Not in diagram" }]
+    .map((g) => ({ ...g, files: files.filter((f) => (f.part || UNMAPPED) === g.id) })).filter((g) => g.files.length);
+  const html = [];
+  const walk = (node, prefix, depth, gid) => {
+    for (const name of Object.keys(node.dirs).sort()) {
+      const d = node.dirs[name], path = prefix + name, key = `${gid}:${path}`;
+      const open = cv.open[key] ?? (Object.keys(node.dirs).length === 1 && Object.keys(node.files).length === 0);
+      html.push(`<div class="tr dir ${open ? "open" : ""}" data-dir="${esc(key)}" style="--d:${depth}">
+        <span class="caret"></span>${icon("folder")}<span class="tn">${esc(name)}</span><span class="tc">${d.count}</span></div>`);
+      if (open) walk(d, path + "/", depth + 1, gid);
+    }
+    for (const f of node.files.sort((a, b) => a.path.localeCompare(b.path))) {
+      html.push(`<div class="tr file ${cv.file?.path === f.path ? "cur" : ""}" data-file="${esc(f.path)}" style="--d:${depth}" title="${esc(f.path)}">
+        <span class="fdot" style="--c:${partColor(f.part)}"></span><span class="tn">${esc(f.path.split("/").pop())}</span>
+        ${f.entry ? `<span class="tag">entry</span>` : ""}<span class="tc">${f.loc ?? ""}</span></div>`);
+    }
+  };
+  for (const g of groups) {
+    const key = `part:${g.id}`, open = cv.open[key] ?? (groups.length === 1);
+    html.push(`<div class="tr comp ${open ? "open" : ""}" data-dir="${esc(key)}" style="--c:${partColor(g.id)}">
+      <span class="caret"></span><span class="lg-dot ${g.id === UNMAPPED ? "hollow" : ""}"></span><span class="tn">${esc(g.name)}</span><span class="tc">${g.files.length}</span></div>`);
+    if (open) {
+      // collapse the common folder prefix so each component starts where its code is
+      const tree = buildTree(g.files);
+      let node = tree, prefix = "";
+      while (Object.keys(node.dirs).length === 1 && node.files.length === 0) {
+        const [only] = Object.keys(node.dirs); prefix += only + "/"; node = node.dirs[only];
+      }
+      if (prefix) html.push(`<div class="tr crumb" style="--d:1">${esc(prefix)}</div>`);
+      walk(node, prefix, 1, g.id);
+    }
+  }
+  $("#cvTree").innerHTML = html.join("") || `<div class="muted pad">No files.</div>`;
+  hydrateIcons($("#cvTree"));
+}
+
+function renderFileMatches(q) {
+  const needle = q.toLowerCase();
+  const hits = visibleFiles().filter((f) => f.path.toLowerCase().includes(needle))
+    .sort((a, b) => a.path.split("/").pop().toLowerCase().includes(needle) === b.path.split("/").pop().toLowerCase().includes(needle)
+      ? a.path.length - b.path.length : a.path.split("/").pop().toLowerCase().includes(needle) ? -1 : 1).slice(0, 300);
+  $("#cvTree").innerHTML = hits.map((f) => `<div class="tr file flat ${cv.file?.path === f.path ? "cur" : ""}" data-file="${esc(f.path)}">
+      <span class="fdot" style="--c:${partColor(f.part)}"></span><span class="tn">${esc(f.path.split("/").pop())}</span>
+      <span class="tp">${esc(f.path.split("/").slice(0, -1).join("/"))}</span></div>`).join("") || `<div class="muted pad">No matching files.</div>`;
+}
+
+let searchSeq = 0;
+async function runTextSearch(q) {
+  const seq = ++searchSeq;
+  if (q.length < 2) { $("#cvTree").innerHTML = `<div class="muted pad">Type at least 2 characters.</div>`; return; }
+  $("#cvTree").innerHTML = `<div class="muted pad">Searching…</div>`;
+  const r = await api(`/api/repos/${state.repo.id}/search?q=${encodeURIComponent(q)}`).catch((e) => ({ error: e.message }));
+  if (seq !== searchSeq) return;
+  if (r.error) { $("#cvTree").innerHTML = `<div class="msg err">${esc(r.error)}</div>`; return; }
+  const allowed = cv.filterPart ? new Set(visibleFiles().map((f) => f.path)) : null;
+  const hits = r.hits.filter((h) => !allowed || allowed.has(h.path));
+  $("#cvTree").innerHTML = hits.map((h) => `<div class="tr hit" data-file="${esc(h.path)}" data-line="${h.line}">
+      <div class="hp">${esc(h.path)}:${h.line}</div><div class="ht">${esc(h.text)}</div></div>`).join("")
+    + (r.truncated ? `<div class="muted pad">More results not shown; refine the search.</div>` : "")
+    || `<div class="muted pad">No matches.</div>`;
+}
+
+function showEmpty() {
+  cv.file = null;
+  $("#cvPath").innerHTML = `<span class="muted">Pick a file</span>`;
+  $$("#cvSymbols, #cvVscode, #cvCursor").forEach((e) => e.classList.add("hidden"));
+  $("#cvBody").innerHTML = `<div class="cv-empty">Select a file on the left. Tip: ⌘-click a name in the code to jump to its definition.</div>`;
+}
+
+async function openFile(path, line = 1, end = null) {
+  const repoId = state.repo.id;
+  let f = cv.file?.repo === repoId && cv.file.path === path ? cv.file : null;
+  if (!f) {
+    $("#cvBody").innerHTML = `<div class="cv-empty">Opening ${esc(path)}…</div>`;
+    try { f = { ...(await api(`/api/repos/${repoId}/file?path=${encodeURIComponent(path)}`)), repo: repoId }; }
+    catch (e) { $("#cvBody").innerHTML = `<div class="cv-empty err">${esc(e.message)}</div>`; return; }
+    cv.file = f;
+    renderFile(f);
+    showOwner(path, repoId);
+  }
+  // reveal in the tree
+  const segs = path.split("/");
+  for (let i = 1; i < segs.length; i++) cv.open[segs.slice(0, i).join("/")] = true;
+  if (!$("#cvQuery").value.trim()) renderTree();
+  $$("#cvTree .tr.cur").forEach((e) => e.classList.remove("cur"));
+  $(`#cvTree .tr.file[data-file="${CSS.escape(path)}"]`)?.classList.add("cur");
+  $(`#cvTree .tr.file[data-file="${CSS.escape(path)}"]`)?.scrollIntoView({ block: "nearest" });
+  gotoLine(line, end);
+}
+
+/* Code → diagram (D-028): which part owns this file at every generated level, with a jump back. */
+async function showOwner(path, repoId) {
+  const el = $("#cvOwner");
+  el.innerHTML = "";
+  let r;
+  try { r = await api(`/api/repos/${repoId}/owner?path=${encodeURIComponent(path)}`); } catch { return; }
+  if (cv.file?.path !== path) return;
+  if (!r.chain.length) { el.innerHTML = `<span class="muted">Not in the diagram</span>`; return; }
+  el.innerHTML = `<span class="lg-dot" style="--c:${partColor(r.chain[0].id)}"></span>${r.chain.map((c) => `<span>${esc(c.name)}</span>`).join(`<span class="sep">›</span>`)}
+    <button class="btn sm ghost" id="cvShowDiagram" title="Show this part in the diagram">${icon("dive")}Show in diagram</button>`;
+  hydrateIcons(el);
+  $("#cvShowDiagram").onclick = () => showInDiagram(r.chain);
+}
+
+async function showInDiagram(chain) {
+  const last = chain[chain.length - 1];
+  closeCode();
+  closePanel(true);
+  state.trail = chain.slice(0, -1).map((c) => ({ path: c.level ? `${c.level}/${c.id}` : c.id, name: c.name }));
+  await openLevel(last.level, { sel: last.id });
+}
+
+function renderFile(f) {
+  const segs = f.path.split("/");
+  $("#cvPath").innerHTML = segs.map((s, i) => i === segs.length - 1 ? `<b>${esc(s)}</b>` : `<span>${esc(s)}</span>`).join(`<span class="sep">/</span>`);
+  const abs = `${cv.tree?.repo || ""}/${f.path}`;
+  $("#cvVscode").href = `vscode://file${encodeURI(abs)}`; $("#cvCursor").href = `cursor://file${encodeURI(abs)}`;
+  $$("#cvVscode, #cvCursor").forEach((e) => e.classList.toggle("hidden", !cv.tree?.repo));
+  const sym = $("#cvSymbols");
+  sym.classList.toggle("hidden", !f.symbols.length);
+  sym.innerHTML = `<option value="">Symbols (${f.symbols.length})</option>` +
+    f.symbols.map((s) => `<option value="${s.line}">${s.kind === "method" ? "  " : ""}${esc(s.name)} · ${s.line}</option>`).join("");
+  if (f.binary || f.too_large) {
+    $("#cvBody").innerHTML = `<div class="cv-empty">${f.binary ? "Binary file" : `File too large to show (${(f.size / 1e6).toFixed(1)} MB)`}.
+      Open it in your editor instead.</div>`;
+    return;
+  }
+  const name = segs[segs.length - 1], ext = name.includes(".") ? name.split(".").pop() : name;
+  const lang = EXT_LANG[ext] || EXT_LANG[name] || (f.lang === "python" ? "python" : null);
+  let html = esc(f.text);
+  if (window.hljs && f.text.length <= HL_MAX) {
+    try { html = lang && hljs.getLanguage(lang) ? hljs.highlight(f.text, { language: lang, ignoreIllegals: true }).value : html; } catch { /* plain */ }
+  }
+  const n = f.lines || 1;
+  let gutter = "";
+  for (let i = 1; i <= n; i++) gutter += `${i}\n`;
+  $("#cvBody").innerHTML = `<div class="cv-code"><div class="cv-hl"></div><pre class="cv-gutter">${gutter}</pre><pre class="cv-text hljs"><code>${html}</code></pre></div>`;
+}
+
+/* Highlight lines line..end (a whole class/function when the index knows its end) and scroll its
+   start into the upper part of the view. */
+function gotoLine(line, end = null) {
+  const code = $("#cvBody .cv-code");
+  if (!code) return;
+  const lh = parseFloat(getComputedStyle($("#cvBody .cv-text")).lineHeight) || 19;
+  line = Math.max(1, line || 1);
+  end = Math.max(line, end || line);
+  const top = (line - 1) * lh;
+  const hl = $("#cvBody .cv-hl");
+  hl.style.top = `${top + 12}px`; hl.style.height = `${(end - line + 1) * lh}px`;
+  hl.classList.toggle("show", line > 1 || end > line);
+  hl.classList.toggle("range", end > line);
+  $("#cvBody").scrollTop = Math.max(0, top - Math.min(80, $("#cvBody").clientHeight / 4));
+  $("#cvRange").textContent = end > line ? `Lines ${line}–${end}` : line > 1 ? `Line ${line}` : "";
+}
+
+/* ⌘/Ctrl-click a name in the code → definitions from the index */
+async function codeClick(e) {
+  if (!(e.metaKey || e.ctrlKey)) return;
+  const range = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+  if (!range || range.startContainer.nodeType !== 3) return;
+  const text = range.startContainer.textContent, i = range.startOffset;
+  let a = i, b = i;
+  while (a > 0 && /[\w]/.test(text[a - 1])) a--;
+  while (b < text.length && /[\w]/.test(text[b])) b++;
+  const word = text.slice(a, b);
+  if (!/^[A-Za-z_]\w*$/.test(word)) return;
+  e.preventDefault();
+  const defs = await api(`/api/repos/${state.repo.id}/definitions?name=${encodeURIComponent(word)}`);
+  const pop = $("#cvDefs");
+  if (defs.length === 1) { pop.classList.add("hidden"); return openFile(defs[0].path, defs[0].line, defs[0].end_line); }
+  pop.innerHTML = defs.length
+    ? `<div class="pop-title">${esc(word)} · ${defs.length} definitions</div>` + defs.map((d) =>
+      `<button data-file="${esc(d.path)}" data-line="${d.line}" data-end="${d.end_line || d.line}"><span class="kind">${esc(d.kind)}</span>${esc(d.name)}<span class="tp">${esc(d.path)}:${d.line}</span></button>`).join("")
+    : `<div class="pop-title">No definition of ${esc(word)} in the index</div>`;
+  pop.style.left = `${Math.min(e.clientX, innerWidth - 380)}px`; pop.style.top = `${Math.min(e.clientY + 14, innerHeight - 260)}px`;
+  pop.classList.remove("hidden");
+  $$("button", pop).forEach((btn) => btn.onclick = () => { pop.classList.add("hidden"); openFile(btn.dataset.file, +btn.dataset.line, +btn.dataset.end); });
+}
+
+function wireCode() {
+  $$("#modeSeg button").forEach((b) => b.onclick = () => (b.dataset.mode === "code" ? openCode({}) : closeCode()));
+  $("#askBtn").onclick = (e) => { e.stopPropagation(); if (state.mode === "code") closeCode(); openRepoPanel("chat"); };
+  $("#cvClose").onclick = closeCode;
+  $("#cvTree").addEventListener("click", (e) => {
+    const row = e.target.closest(".tr");
+    if (!row) return;
+    if (row.classList.contains("crumb")) return;
+    if (row.dataset.dir) { cv.open[row.dataset.dir] = !row.classList.contains("open"); renderTree(); return; }
+    openFile(row.dataset.file, +(row.dataset.line || 1));
+  });
+  let t;
+  $("#cvQuery").addEventListener("input", () => {
+    clearTimeout(t);
+    const q = $("#cvQuery").value.trim();
+    if (cv.smode === "text") t = setTimeout(() => (q ? runTextSearch(q) : renderTree()), 300);
+    else renderTree();
+  });
+  $$(".cv-mode button").forEach((b) => b.onclick = () => {
+    cv.smode = b.dataset.smode;
+    $$(".cv-mode button").forEach((x) => x.classList.toggle("on", x === b));
+    const ind = $(".cv-mode .seg-ind"); ind.style.left = `${b.offsetLeft}px`; ind.style.width = `${b.offsetWidth}px`;
+    $("#cvQuery").placeholder = cv.smode === "files" ? "Filter files…" : "Search text in files…";
+    $("#cvQuery").dispatchEvent(new Event("input"));
+    $("#cvQuery").focus();
+  });
+  $("#cvSymbols").onchange = (e) => {
+    const sym = cv.file?.symbols.find((x) => String(x.line) === e.target.value);
+    if (sym) gotoLine(sym.line, sym.end_line);
+  };
+  $("#cvBody").addEventListener("click", codeClick);
+  document.addEventListener("click", (e) => { if (!e.target.closest("#cvDefs")) $("#cvDefs").classList.add("hidden"); });
+  requestAnimationFrame(() => { syncModeSeg(); const b = $(".cv-mode button.on"), ind = $(".cv-mode .seg-ind");
+    if (b) { ind.style.left = `${b.offsetLeft}px`; ind.style.width = `${b.offsetWidth}px`; } });
+}
+
 /* ------------------------------------------------------------ URL state */
 let lastHash = "";
 function writeHash() {
@@ -623,21 +1233,28 @@ function writeHash() {
   const q = new URLSearchParams({ repo: state.repo.id });
   if (state.path) q.set("path", state.path);
   if (state.sel) q.set("sel", state.sel);
-  if (state.sel && state.view !== "explain") q.set("view", state.view);
+  if (state.repoPanel) q.set("panel", "repo");
+  if ((state.sel || state.repoPanel) && state.view !== "explain") q.set("view", state.view);
+  if (state.mode === "code") q.set("mode", "code");
   lastHash = `#${q}`;
   history.replaceState(null, "", lastHash);
 }
 
 // Deep links (also how the desktop app and integrations drive the UI, see docs/INTEGRATION.md):
-//   #repo=<id>[&path=<level>][&sel=<part>][&view=chat]   show a cached repo
+//   #repo=<id>[&path=<level>][&sel=<part>][&view=chat|code][&panel=repo][&mode=code]   show a cached repo
 //   #open=<local path or git URL>[&path=..][&sel=..]      open by source, indexing it first if needed
 //   #settings=<codebases|model|plugins|storage|appearance>  open the settings page (on load)
 async function routeHash() {
   if (location.hash === lastHash) return;     // our own replaceState
   const h = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
-  if (h.view === "chat") state.view = "chat";
+  if (h.view === "chat" || h.view === "code") state.view = h.view;
   if (h.open) return openSource(h.open, h.path || "", h.sel || null);
-  if (h.repo && state.repos.some((r) => r.id === h.repo)) return selectRepo(h.repo, h.path || "", h.sel || null);
+  if (h.repo && state.repos.some((r) => r.id === h.repo)) {
+    await selectRepo(h.repo, h.path || "", h.sel || null);
+    if (h.panel === "repo") openRepoPanel(state.view);
+    if (h.mode === "code") openCode({});
+    return true;
+  }
   return false;
 }
 
@@ -693,6 +1310,79 @@ function showSection(sec) {
   if (sec === "model") syncProviderForm();
   if (sec === "appearance") syncThemeSeg();
   if (sec === "storage") renderStorage();
+  if (sec === "updates") renderUpdates();
+}
+
+/* Updates (D-023): desktop app only; the shell checks GitHub, verifies and installs. */
+const desk = () => window.codevizDesktop?.update;
+const updState = { info: null, latest: null, busy: false };
+
+function setUpdateDot(on) { $("#updDot").classList.toggle("hidden", !on); $("#updNavDot").classList.toggle("hidden", !on); }
+
+async function renderUpdates() {
+  $("#updAuto").checked = localStorage.getItem("codeviz.autoUpdate") !== "off";
+  $("#updAuto").onchange = (e) => localStorage.setItem("codeviz.autoUpdate", e.target.checked ? "on" : "off");
+  if (!desk()) {
+    $("#updCurrent").textContent = "Web version";
+    $("#updReleases").href = "https://github.com/ethanyanjiali/codeviz/releases";
+    $("#updStatus").textContent = "Updates are handled by the desktop app. Running from source? Use git pull.";
+    $("#updCheck").classList.add("hidden");
+    return;
+  }
+  updState.info = updState.info || await desk().info();
+  $("#updCurrent").textContent = `Codeviz ${updState.info.version}`;
+  $("#updReleases").href = updState.info.releasesUrl;
+  $("#updCheck").onclick = () => checkUpdates(false);
+  $("#updInstall").onclick = () => installUpdate("install");
+  $("#updDownload").onclick = () => installUpdate("download");
+  showUpdate();
+}
+
+function showUpdate() {
+  const r = updState.latest;
+  $("#updAvail").classList.toggle("hidden", !(r && r.newer));
+  if (!r) return;
+  if (!r.newer) { $("#updStatus").textContent = `You're up to date (latest is ${r.latest}).`; return; }
+  $("#updStatus").textContent = "";
+  $("#updTitle").textContent = `Codeviz ${r.latest} is available`;
+  $("#updPage").href = r.page;
+  $("#updNotes").innerHTML = md(r.notes || "");
+  const blocked = r.blocker || (!r.asset ? "This release has no download for this Mac." : null);
+  $("#updInstall").classList.toggle("hidden", !!blocked);
+  $("#updDownload").classList.toggle("hidden", !r.asset);
+  $("#updBlocker").classList.toggle("hidden", !blocked);
+  $("#updBlocker").textContent = blocked || "";
+}
+
+async function checkUpdates(quiet) {
+  if (!desk() || updState.busy) return;
+  if (!quiet) { $("#updStatus").textContent = "Checking…"; $("#updCheck").disabled = true; }
+  try {
+    updState.latest = await desk().check();
+    setUpdateDot(!!updState.latest.newer);
+    if (!quiet || updState.latest.newer) showUpdate();
+  } catch (err) {
+    if (!quiet) $("#updStatus").textContent = `Couldn't check: ${err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "")}`;
+  } finally { $("#updCheck").disabled = false; }
+}
+
+async function installUpdate(mode) {
+  if (updState.busy) return;
+  updState.busy = true;
+  $$("#updInstall, #updDownload, #updCheck").forEach((b) => (b.disabled = true));
+  $("#updProg").classList.remove("hidden");
+  $("#updStatus").textContent = mode === "download" ? "Downloading…" : "Downloading the update…";
+  try {
+    const r = await desk().install(mode);
+    $("#updStatus").textContent = r.done === "downloaded"
+      ? `Saved to ${r.path}. Quit Codeviz, then replace the app in Applications with the new one.`
+      : `Installing ${r.version}… Codeviz will restart in a moment.`;
+  } catch (err) {
+    $("#updStatus").textContent = `Update failed: ${err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "")}`;
+    $("#updProg").classList.add("hidden");
+    updState.busy = false;
+    $$("#updInstall, #updDownload, #updCheck").forEach((b) => (b.disabled = false));
+  }
 }
 
 /* Storage (D-018): data location, e.g. iCloud Drive */
@@ -890,7 +1580,15 @@ function wire() {
   // top bar
   $("#repoBtn").onclick = (e) => { e.stopPropagation(); togglePopover("#repoPop"); };
   $("#modelBtn").onclick = (e) => { e.stopPropagation(); openSettings("model"); };
-  $("#settingsBtn").onclick = (e) => { e.stopPropagation(); openSettings("codebases"); };
+  $("#settingsBtn").onclick = (e) => { e.stopPropagation(); openSettings(updState.latest?.newer ? "updates" : "codebases"); };
+  if (desk()) {
+    desk().onProgress(({ got, total }) => {
+      const pct = total ? Math.round((got / total) * 100) : 0;
+      $("#updProg > div").style.width = `${pct}%`;
+      $("#updStatus").textContent = `Downloading… ${pct}% of ${(total / 1e6).toFixed(0)} MB`;
+    });
+    if (localStorage.getItem("codeviz.autoUpdate") !== "off") setTimeout(() => checkUpdates(true), 4000);
+  }
   $("#settingsClose").onclick = closeSettings;
   $("#settings").addEventListener("click", (e) => { if (e.target.id === "settings") closeSettings(); });
   $$(".settings-nav a").forEach((a) => a.onclick = () => showSection(a.dataset.sec));
@@ -955,8 +1653,8 @@ function wire() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat($("#chatInput").value); }
   });
   $("#chatReset").onclick = async () => {
-    const path = partPath(state.sel);
-    if (state.chatBusy[path]) return;
+    const path = panelKey();
+    if (path === null || state.chatBusy[path]) return;
     await api(`/api/repos/${state.repo.id}/chat?path=${encodeURIComponent(path)}`, { method: "DELETE" });
     loadChat(path);
   };
@@ -964,13 +1662,17 @@ function wire() {
     if (e.key !== "Escape" || e.target.closest("textarea, input")) return;
     if (!$("#settings").classList.contains("hidden")) return closeSettings();
     if (!$$(".popover").every((p) => p.classList.contains("hidden"))) return closePopovers();
-    if (state.sel) return closePanel();
+    if (!$("#cvDefs").classList.contains("hidden")) return $("#cvDefs").classList.add("hidden");
+    if (state.mode === "code") return closeCode();
+    if (state.sel || state.repoPanel) return closePanel();
     if (state.trail.length) goUp(state.trail.length > 1 ? state.trail[state.trail.length - 2].path : "");
   });
 }
 
 (async function main() {
   wire();
+  wireCode();
+  wireCaps();
   await loadPresets();
   await loadRepos();
   addEventListener("hashchange", routeHash);

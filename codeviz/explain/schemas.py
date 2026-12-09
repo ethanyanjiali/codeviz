@@ -22,17 +22,35 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# Fields with defaults are newer than the oldest saved levels (D-027): old records load with the
+# default, while the LLM schema still requires them (inline_schema marks every property required).
+
 class InterfaceItem(_Strict):
     name: str
     kind: Literal["HTTP API", "CLI", "Python API", "Library API", "IPC / RPC",
                   "Plugin / extension point", "Abstract base class", "Config", "Other"]
     description: str               # one line
+    code: str = ""                 # D-029 locator: "<module>:<Symbol>" / "<module>:<Class.method>" / "<file path>"
+
+
+class KeyCode(_Strict):
+    """A place in the code a newcomer should open first (D-029)."""
+    name: str                      # short label, e.g. "Scheduler.event_loop_normal"
+    code: str                      # locator, same format as InterfaceItem.code
+    why: str                       # one short sentence: what it is and why to read it first
+
+
+class CodeGuide(_Strict):
+    """On-demand "start reading here" list for a part or the whole repo (D-029) — used for levels
+    generated before key_code existed, and for the repo-wide panel."""
+    items: list[KeyCode]
 
 
 class Explain(_Strict):
     what: list[str]                # 2-4 short bullets: what it does and why it exists
     interfaces: list[InterfaceItem]
     key_terms: list[str]
+    key_code: list[KeyCode] = []   # D-029: up to 4 places to start reading
 
 
 class Part(_Strict):

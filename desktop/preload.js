@@ -1,5 +1,5 @@
 // Marks the page as running inside the desktop app (CSS leaves room for the traffic lights and
-// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` to the page.
+// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.update` to the page.
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
@@ -9,5 +9,13 @@ contextBridge.exposeInMainWorld("codevizDesktop", {
   reveal: (p) => ipcRenderer.invoke("codeviz:reveal", String(p)),
   // Native folder picker (Settings → Storage); resolves to a path or null.
   chooseFolder: () => ipcRenderer.invoke("codeviz:choose-folder"),
+  // Updates (Settings → Updates): info, check GitHub, install ("install" swaps the app and
+  // relaunches; "download" saves the zip to Downloads), and download progress events.
+  update: {
+    info: () => ipcRenderer.invoke("codeviz:update-info"),
+    check: () => ipcRenderer.invoke("codeviz:update-check"),
+    install: (mode) => ipcRenderer.invoke("codeviz:update-install", mode === "download" ? "download" : "install"),
+    onProgress: (cb) => ipcRenderer.on("codeviz:update-progress", (_e, p) => cb(p)),
+  },
 });
 window.addEventListener("DOMContentLoaded", () => document.documentElement.classList.add("electron"));

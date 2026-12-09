@@ -23,9 +23,10 @@ import subprocess
 import tempfile
 import threading
 
-from .providers import Provider, ProviderConfig, ProviderError, inline_schema
+from .providers import Provider, ProviderConfig, ProviderError, caps, inline_schema
 
 READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
+WEB_TOOLS = ["WebSearch", "WebFetch"]
 TIMEOUT_S = 45 * 60
 MODELS = ["default", "opus", "sonnet", "haiku", "fable"]
 
@@ -52,13 +53,17 @@ class ClaudeCodeProvider(Provider):
         except Exception as e:
             raise ProviderError(f"Claude Code output did not match {schema.__name__}: {e}") from e
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         if not workdir:
             raise ProviderError("Claude Code provider needs the repository directory (workdir).")
+        c = caps(capabilities)
+        names = READ_ONLY_TOOLS + (WEB_TOOLS if c["web"] else []) + (["Bash"] if c["shell"] else [])
         note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use Claude Code's "
-                f"read-only Read, Grep and Glob tools on it. Refer to files by paths RELATIVE to the "
-                f"repository root.")
-        cmd = self.command(system + note, None, READ_ONLY_TOOLS, workdir)
+                f"Read, Grep and Glob tools on it" + (", WebSearch/WebFetch for the web" if c["web"] else "")
+                + (", your MCP tools (e.g. internal docs)" if c["mcp"] else "")
+                + (", and Bash for commands (cd into the repository first)" if c["shell"] else "")
+                + ". Refer to files by paths RELATIVE to the repository root.")
+        cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"])
         result = self._exec(cmd, self.transcript(history), workdir, emit)
         return str(result.get("result") or "").strip()
 
@@ -73,14 +78,20 @@ class ClaudeCodeProvider(Provider):
 
     # ------------------------------------------------------------ internals
 
-    def command(self, system: str, schema_json: str | None, tools: list[str], workdir: str | None) -> list[str]:
+    def command(self, system: str, schema_json: str | None, tools: list[str], workdir: str | None,
+                mcp: bool = False, open_perms: bool = False) -> list[str]:
+        """`tools` = the built-in tools that exist in the session. MCP servers (the user's own
+        Claude Code setup) load only with mcp=True. open_perms lets every available tool run
+        without asking (needed for MCP tools and Bash); otherwise only `tools` may run."""
         cmd = [self.binary, "-p", "--output-format", "stream-json", "--verbose",
                "--system-prompt", system, "--tools", ",".join(tools),
-               "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",
-               "--no-session-persistence"]
+               "--permission-mode", "bypassPermissions" if open_perms else "dontAsk",
+               "--setting-sources", "", "--no-session-persistence"]
+        if not mcp:
+            cmd.append("--strict-mcp-config")
         if schema_json:
             cmd += ["--json-schema", schema_json]
-        if tools:
+        if tools and not open_perms:
             cmd += ["--allowedTools", *tools]
         if workdir:
             cmd += ["--add-dir", workdir]

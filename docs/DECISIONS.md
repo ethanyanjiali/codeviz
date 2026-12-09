@@ -6,6 +6,173 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-029 · 2026-12-09 · Verified code locations from the AI; described Code tab
+**Decision:**
+- **Locators in generated levels**: `InterfaceItem.code` and `Explain.key_code` (up to 4
+  `KeyCode{name, code, why}`). The model writes locators as `<module>:<Symbol>`,
+  `<module>:<Class.method>` or a file path, copied from the outline.
+- **Verified, never trusted**: `codebrowse.resolve_locator` checks each locator against the index
+  (falling back to name lookup if the module is wrong). `code_refs()` runs after level generation;
+  verified locations go to `meta.code_refs` ({locator: {path, line, end_line, kind, name}});
+  `key_code` entries that don't resolve are dropped. Unresolved interface locators stay and the UI
+  falls back to the D-028 name lookup.
+- **Explain**: interface names link to the AI-verified location first, name lookup second.
+- **Code tab redesigned** (user feedback: a flat list of most-imported files gave no context):
+  1. *Start reading here*: 4–8 places in reading order, each with a one-sentence reason — from the
+     level's `key_code`, or from an on-demand **code guide** (`POST /api/repos/{id}/guide`,
+     `CodeGuide` schema, stored in `guides/<path>.json` with its own `code_refs`). Older levels and
+     the repo-wide panel show a "Pick key code" card instead (one cheap structured call; ~12 s on
+     Scheduler with the Claude subscription).
+  2. *Inside <part>* / *Main parts*: the parts of the level below (if generated), each with its
+     tagline and up to 3 key items (AI `key_code` if present, else documented symbols from the index).
+     Not dived yet: key classes & functions with their docstrings.
+  3. Entry points / most-imported files: collapsed under "Files".
+- `/code` adds `start`, `start_source` ("diagram" | "guide" | "") and `groups`.
+- `inline_schema` now marks every property required and strips defaults, so model fields can have
+  defaults for loading old records (D-027) while strict structured outputs still require them.
+
+**Why:** names alone resolve ambiguously (many `run`/`Scheduler` symbols in a large repo); the
+generator already knows which one it means. Asking for a locator and verifying it keeps precision
+without letting the model invent locations. Descriptions give context before opening a file.
+
+**Backward compatibility:** levels without `code`/`key_code`/`meta.code_refs` load with defaults;
+the Code tab shows the guide card and static fallbacks; Explain uses name lookup (tested).
+
+---
+
+## D-028 · 2026-12-09 · Explain ↔ code links, code ranges, Ask shows the view, diagram ↔ code mapping
+**Decision:**
+- **Explain links to code**: names in the Explain text (bullets, interface names/descriptions, key
+  terms) that look like code (CamelCase, snake_case, dotted, `name()`, file paths, `VERB /route`)
+  are sent to `POST /api/repos/{id}/resolve`; `codebrowse.resolve_names` finds them in the index
+  (cached symbol table), preferring the part's own modules, then classes/functions over methods;
+  routes are found by searching for the quoted route string. Resolved names become links; the rest
+  stays text. Works on levels generated before this (no new level fields).
+- **Ranges**: every symbol location carries `end_line` (defaults to `line` for old indexes); the
+  browser highlights the whole range with an accent bar and shows "Lines a–b".
+- **Ask shows where you are**: the repo panel's subtitle and context line name the current view,
+  and suggestions adapt ("How does Scheduler fit into the whole system?"). (The agent already got
+  the view via D-025.)
+- **Diagram ↔ code mapping**: Explain gets "Where it lives" (`indexer.folders_of`: the few deepest
+  folders covering the part's files) whose rows open the browser at that folder; the tree can be
+  grouped by **Components** (each part a top-level node with its folder tree, common prefix
+  collapsed) or by Folders; a **Not in diagram** filter shows files no part covers; each open
+  file shows its owner at every generated level (`GET /owner`, `codebrowse.owner_chain`) with
+  **Show in diagram**, which navigates to that level and selects the part.
+**Why:** User feedback on v0.7: explanations should link to code, opening code should highlight
+the relevant region in long files, Ask should reflect the current view, and the diagram and the
+code structure should map onto each other more clearly.
+**Implies:** Link quality depends on the explanation naming real symbols; newer levels could add an
+LLM-chosen code reference per interface (optional field, old levels keep the lookup). On SGLang,
+5,977 of 13,352 files are "Not in diagram" (tests, docs, benchmarks, unrelated tooling) — useful
+to see what the top-level map leaves out.
+
+## D-027 · 2026-12-09 · Backward compatibility is a standing rule
+**Decision:** Anything an older version saved must keep loading and working; new information is
+computed on the fly or defaulted, never required. Concretely:
+- **Diagram levels** saved before `external_links` / `meta.externals` load as before (`load_level`).
+  The new Code tab and code browser need no new level fields: key code is computed from the index
+  plus each part's `packages`; a part without packages shows a note instead of failing.
+- **Indexes** missing newer module fields (`fan_in`, `is_entry`, `entry_reasons`, `functions`,
+  `doc`) still work (`code_highlights` / `codebrowse` read with defaults).
+- **Chats** without `view` / `capabilities` fields render as before; the repo-wide chat uses the
+  existing `root` chat key. A stale `view` (diagram regenerated) is ignored, not an error.
+- **Browser state**: no saved chat-agent settings → defaults (Web, MCP on; Shell off).
+- **Plugins**: protocol 1.0 manifests keep working (1.0 requests, offered read-only); Python
+  plugins whose `chat()` lacks `capabilities` are called without it (`_adapt_chat`).
+- **Source folder gone** (clone deleted/moved): code views answer with a clear 404 telling the user
+  to re-add the codebase; the cached diagram still shows.
+**Why:** User: maps generated by an agent in the past must be handled gracefully when new features
+need information they don't have.
+**Implies:** Every schema/format change states its fallback here or in its own entry, with a test
+that loads data in the old shape (see `test_level_saved_by_old_version_still_loads`,
+`test_code_highlights_tolerates_old_index`, `test_plugin_protocol_versions`,
+`test_old_python_plugin_without_capabilities_param`).
+
+## D-026 · 2026-12-09 · Chat agent capabilities: web, MCP, shell (+ plugin protocol 1.1)
+**Decision:** Settings → Model → **Chat agent** has three switches sent with every chat as
+`capabilities: {web, mcp, shell}` (defaults: Web and MCP on, Shell off behind a one-time warning).
+Each preset declares what it supports (`PRESETS[].capabilities`, plugins via their manifest); the
+server intersects request and support (`effective_caps`) before calling `chat_turn`, and the reply
+records what was enabled. Diagram generation never gets capabilities. Mapping:
+Claude Code: WebSearch/WebFetch, MCP by dropping `--strict-mcp-config`, Bash; MCP or shell switch
+permissions to `bypassPermissions` with the built-in tool list still pinned by `--tools`.
+Codex: `--search`, `-c mcp_servers={}` unless MCP, `-s danger-full-access` for shell.
+Grok: `web_search,web_fetch` tools / no `--disable-web-search`, `bash`, `bypassPermissions`.
+Antigravity: shell → `--dangerously-skip-permissions` instead of plan mode + sandbox; web/MCP follow
+its own settings. Anthropic API: server tools `web_search_20260318` / `web_fetch_20260318` with
+`pause_turn` resume and container carry-over; no MCP. API + OpenAI-compatible: shell through
+Codeviz's `run_command` tool (repo cwd, 120 s timeout, 20k output cap). Plugin protocol
+`codeviz-provider/1.1` adds `capabilities` to chat requests, filtered to the manifest's list.
+**Why:** User wants the chat to be a full agent (internal docs via their CLIs' MCP setups, the web,
+and a full shell).
+**Implies:** Prompt-injection risk is real with shell + web + internal docs; the warning says so and
+every tool call is streamed into the chat. Verified live on the Claude subscription: a repo-wide
+question used the view context and read code; a web question ran WebFetch + WebSearch and cited
+sources. Codex/Grok/Antigravity capability flags are unit-tested, not yet run live.
+
+## D-025 · 2026-12-09 · Repo-wide chat, Code tab, code browser (PLAN-0.7 §1, §4–6)
+**Decision:**
+- **Repo-wide chat**: top-bar **Ask** opens the panel for the whole codebase (Code + Chat tabs);
+  backend allows chat at path `""` with the top-level diagram + repo outline as context. Each
+  message also carries the diagram **view** the user is on (`view`); the agent is told where they
+  are and what that level contains, the chat stays open while diving, and user messages show
+  "asked while viewing …". One conversation, not one per view (user's choice).
+- **Code tab** (part and repo panels): `indexer.code_highlights` — entry points (ranked: HTTP
+  routes / launchers / `__main__.py` over scripts with a main guard; tests/benchmarks demoted),
+  most depended-on files (fan-in), key types & functions (private names skipped). Static and
+  instant; items open the code browser at the line.
+- **Code browser** (`codebrowse.py` + `/tree`, `/file`, `/search`, `/definitions`): full-window,
+  read-only; tree of every file coloured by the owning part of the chosen level
+  (`file_owners`: indexed modules by packages, other files by their folder's majority), Files /
+  Text search (ripgrep when installed), highlight.js, symbol jump, ⌘-click → definitions from the
+  index, Open in VS Code / Cursor. Paths are confined to the repo. Top-bar **Diagram | Code**
+  opens it at the repo root; a part's "Open code" narrows it to that part.
+- Front-end libraries are vendored in `web/vendor/` (dagre, marked, DOMPurify, highlight.js; see
+  `web/vendor/README.txt` + SHA256SUMS) so the app works offline.
+**Why:** User wants key code per component, a way to navigate the codebase from the app, a
+top-level code structure view, and meta questions about the whole repo that follow where they are.
+**Implies:** The tree is capped at 25k files and files above 1 MB aren't shown; highlighting stops
+at 300 KB (plain text beyond). Definitions come from the static index, so only indexed languages
+have go-to-definition.
+
+## D-024 · 2026-12-09 · User-facing errors; clearer git clone failures
+**Decision:** New `codeviz/errors.py` with `UserError(title, hint, detail, kind)`. Jobs that fail
+with one expose `error_info` (no traceback in the log); the web UI's reusable `renderError()` shows
+an error card: title, hint (markdown, with commands), Retry, and the raw tool output behind
+Details/Copy. Other exceptions still show as plain text. `sources.py` now:
+- maps git's stderr to a cause + fix (`classify_git_error`): not found / no access, sign-in needed,
+  SSH key rejected, host unreachable (VPN), TLS certificate, branch, fallback; hints name the host
+  (`gh auth login --hostname <host>` for GitHub Enterprise);
+- runs git with `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `ssh -o BatchMode=yes`, so it
+  fails at once instead of waiting on a prompt the app can't show;
+- accepts browser URLs (`/tree/<ref>…`, `/blob/…`, query, anchor);
+- removes partial clone folders (after a failure, or left over from an earlier one);
+- clones a different repo with an already-used name into `<owner>-<name>` instead of reusing the
+  wrong clone; missing git → "run `xcode-select --install`".
+**Why:** Adding an internal GitHub repo showed "git clone failed: Cloning into '/Users/…" cut off
+in a one-line status: git's actual reason came after the line that got truncated.
+**Implies:** New job kinds should raise `UserError` for expected failures (e.g. provider not logged
+in) to get the same card.
+
+## D-023 · 2026-12-09 · In-app updates from GitHub Releases
+**Decision:** `desktop/updater.js` (pure, unit-tested with `node --test`, run before every build)
+checks `api.github.com/repos/<codeviz.updateRepo>/releases/latest`, picks
+`Codeviz-<ver>-mac-<arch>.zip`, downloads it while streaming a sha256 and refuses it unless it
+matches the digest GitHub publishes for the asset (and the URL is this repo's release download).
+Install: unzip with ditto, then a detached shell script waits for the app to quit, swaps the
+bundle (rolling back on failure), clears quarantine and relaunches. main.js exposes it over IPC
+(`codeviz:update-info|check|install`); the page never passes a URL — main re-checks GitHub before
+downloading. Settings → Updates shows installed/latest, release notes, Download & install, Just
+download (to ~/Downloads), progress, and "Check when Codeviz starts" (default on; a dot on the
+gear when an update exists). Copies that can't replace themselves (local project builds, a
+non-writable folder, App Translocation) only offer the download.
+**Why:** User wants to check for and install updates from the app.
+**Implies:** Every release must keep the asset name pattern. Because Node's download sets no
+quarantine flag, in-app updates don't trigger Gatekeeper again; only the first manual install
+does. Verified end to end: a locally built 0.5.9 found v0.6.0, downloaded and verified it, swapped
+itself and relaunched as 0.6.0.
+
 ## D-022 · 2026-12-09 · Release builds bundle uv
 **Decision:** `npm run release` downloads a pinned official uv release (`UV_VERSION` in
 desktop/scripts/release.js, currently 0.13.13) for the build Mac's arch, verifies its published

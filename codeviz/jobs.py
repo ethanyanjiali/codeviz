@@ -25,6 +25,7 @@ class Job:
         self.log: list[str] = []
         self.result = None
         self.error: str | None = None
+        self.error_info: dict | None = None   # UserError fields for the UI's error card (D-024)
         self.created = time.time()
         self._lock = threading.Lock()
 
@@ -37,6 +38,7 @@ class Job:
         with self._lock:
             return {"id": self.id, "kind": self.kind, "title": self.title, "status": self.status,
                     "log": list(self.log), "result": self.result, "error": self.error,
+                    "error_info": self.error_info,
                     "created": self.created}
 
 
@@ -58,7 +60,10 @@ class JobManager:
             except Exception as e:
                 job.error = str(e) or type(e).__name__
                 job.emit("ERROR: " + job.error)
-                job.emit(traceback.format_exc(limit=3))
+                if hasattr(e, "to_info"):
+                    job.error_info = e.to_info()      # expected failure: no traceback noise
+                else:
+                    job.emit(traceback.format_exc(limit=3))
                 job.status = "error"
 
         self.pool.submit(run)
