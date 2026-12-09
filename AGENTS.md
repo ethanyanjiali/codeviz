@@ -1,0 +1,125 @@
+# Agent handoff guide
+
+Read this first if you are an agent (or person) continuing development.
+
+## What this is
+A local web app that explains an unfamiliar codebase to a newcomer: architecture,
+components, interfaces and end-to-end use-case flows. Product direction and the reasons
+behind every major choice are in `docs/DECISIONS.md`; the module map and contracts are in
+`docs/ARCHITECTURE.md`. Read both before changing anything structural.
+
+## Standing rules (from the user)
+1. **Modular, replaceable components with clear interfaces, testable in isolation.**
+   Keep vendor code inside `codeviz/llm/`, language parsing inside `codeviz/indexer/`,
+   HTTP wiring inside `server.py`. New collaborators are injected, not imported globally.
+   Every interface change comes with tests (use `FakeProvider` and the fixture repo).
+2. **Living documentation.** Every major change (new module, changed interface or JSON
+   contract, new dependency, product-direction change) updates, in the same change:
+   - `docs/DECISIONS.md`: new dated entry (decision / why / implies),
+   - `docs/ARCHITECTURE.md`: tables and contracts,
+   - `## Status` below.
+3. **Diagram first, minimal UI** (D-011). One zoomable diagram with labels only; details live in
+   the side panel (Explain / Chat). Don't add walls of text, extra tabs, popups or code dumps.
+   Keep it looking polished (dark glass style in `web/style.css`).
+
+## Run, test, check
+```sh
+uv sync
+uv run pytest                     # offline, ~2 s
+uv run codeviz --port 8765        # web UI at http://127.0.0.1:8765
+cd desktop && npm install && npm run build && npm run install-app   # desktop app → /Applications/Codeviz.app
+cd desktop && npm run release                                       # downloadable zip (bundled backend)
+```
+Integrations (URL scheme, CLI, HTTP API, discovery file): `docs/INTEGRATION.md`. After changing
+`desktop/` rebuild + reinstall; after changing Python/web code just restart the app (it runs the
+backend and serves `web/` straight from this folder).
+Credentials: default provider is the Claude subscription via the Claude Code CLI (`claude`
+logged in with `/login`, claude.ai account). Claude API: `ant auth login` or `ANTHROPIC_API_KEY`.
+Other providers: their env var (see `PRESETS` in `codeviz/llm/providers.py`) or a key typed into the UI.
+
+### Manual checks (not automated)
+- Live LLM: open a repo (top level generates), dive into one part, ask one question in Chat.
+  The job log line "auth: Claude subscription" confirms the subscription is billed.
+- UI rendering: headless Chrome works for screenshots, e.g.
+  `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --window-size=1440,900 --virtual-time-budget=9000 --screenshot=out.png "http://127.0.0.1:8765/#repo=<id>&path=<level path>&sel=<part id>&view=chat"`
+  (deep link params: `repo`, `path` (level), `sel` (selected part), `view=chat`).
+- To check rendering without an LLM, seed a scratch `CODEVIZ_HOME` with canned levels via
+  `Store.save_level` (shape: `tests/conftest.py` → `canned`) — never write fake data into the real
+  `.codeviz-data/`.
+
+## Layout
+```
+codeviz/
+  sources.py          path | git URL -> local dir
+  indexer/            static index (core, fs, model, python_lang, regex_langs, views)
+  llm/                Provider interface (structured + chat): anthropic, openai_compat, claude_code, fake
+  explain/            schemas (Level/Part), repo_tools, tasks (generate_level / chat_turn)
+  store.py jobs.py    persistence, background jobs
+  server.py           FastAPI routes (create_app)
+web/                  index.html, app.js, style.css (no build step)
+desktop/              Electron shell (main.js, preload.js, splash.html, scripts/, build/icon.png)
+tests/                pytest; conftest has the fixture repo + canned outputs
+docs/                 ARCHITECTURE.md, DECISIONS.md, INTEGRATION.md
+repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored)
+```
+
+## Status
+_Update this section at the end of every work session._
+
+**2026-12-09 — v0.5.0 published (D-019, D-020).**
+- Plugins: "Download agent guide" / "Copy prompt for an agent". Appearance buttons fixed.
+- Release build bundles the backend (`cd desktop && npm run release`), verified standalone from a
+  scratch folder (bundled backend + venv in user data). Published as a GitHub Release.
+- Releasing: bump `desktop/package.json` version, `npm run release`, then
+  `gh release create v<version> desktop/dist/Codeviz-<version>-mac-arm64.zip`.
+- 30 offline tests pass.
+
+**2026-12-08 — v0.5: custom data location / iCloud (D-018).**
+- Settings → Storage: Use iCloud Drive / Choose folder… / Reset; move, copy or adopt existing data.
+  29 offline tests (relocation modes, guards, iCloud placeholder download). UI checked in headless
+  Chrome (Storage section renders; iCloud Drive detected on this Mac). The user's data has NOT been
+  moved — that's their action. Phone viewer: not started; the data-folder JSON is its contract.
+
+**2026-12-08 — v0.4: Settings page + provider plugins (D-016).**
+- Settings (gear): per-codebase copyable open commands (URL scheme / CLI / agent instructions),
+  Model form, Plugins (discover/Use/Reload/folder), Appearance. Codebases can be removed.
+- Plugins: command plugins (codeviz-provider/1 stdin/stdout protocol) and Python plugins; templates
+  in `examples/plugins/`. The example command plugin is installed in the app's plugins folder and
+  was verified live (chat on SGLang, 12 s). 26 offline tests pass.
+- Gotcha found: deleting a block of `web/index.html` removed `#levelMeta` and broke startup —
+  check the browser console (`--enable-logging=stderr --v=0` with headless Chrome) after HTML edits.
+
+**2026-12-08 — v0.3: outside neighbours (D-014), desktop app + integrations (D-015).**
+- Dived levels show the parent's neighbours as "outside" entry/exit cards (verified live: SGLang ›
+  Scheduler regenerated on the Claude subscription — API Frontend enters at Request Intake).
+  Each level shows "Mapped by <model> · <time>".
+- `/Applications/Codeviz.app` built, installed and verified: backend starts via uv, discovery file
+  written, `/api/health` OK, cached data imported, and `uv run codeviz open repos/sglang --path
+  scheduler --select intake` drove the running app (POST /api/open → level requests in backend.log).
+  The Electron window itself was not screenshot-verified from the agent (no window capture used).
+- 22 offline tests pass. Headless-Chrome checks: force dark with `--blink-settings=preferredColorScheme=0`.
+
+**2026-12-08 — v0.2: UX redesign (D-011) + chat (D-012).**
+- UI is now one zoomable diagram (dark glass style) with a side panel: Explain tab + Chat tab
+  (agent with the selected part as context); dive buttons open a part's own diagram; levels are
+  generated on demand and cached. Removed: flows, Ask, Structure graph, code refs, overview text.
+- **Verified live on the Claude subscription** (Claude Code, `claude-opus-5-5`, auth "Claude
+  subscription"): dive into SGLang › Scheduler (48 s, 8 grounded sub-parts) and one Chat turn on
+  Batch Selection Policy (33 s, 9 read-only tool calls, accurate answer with file:line refs).
+  This found and fixed the `inline_schema` title bug (D-012).
+- SGLang's top level was converted from the v0.1 Opus overview by a one-off script (not in the
+  repo); regenerate it with force to get native taglines/labels. The old `overviews/` folder under
+  `.codeviz-data/repos/sglang-*/` is obsolete data from v0.1.
+- Light/dark themes with a top-bar toggle (D-013); edge labels are sized and placed by dagre.
+- 20 offline tests pass; UI checked via headless Chrome (force dark with `--blink-settings=preferredColorScheme=0`; headless defaults to light) (top level, selection, dive, chat views).
+- Not verified live since the redesign: the Anthropic API and OpenAI-compatible providers' `chat`
+  (unit-tested only), and repo add through the new UI with a git URL.
+- Next candidates:
+  1. Stream chat replies token-by-token (SSE) instead of job polling; cancel button.
+  2. "Regenerate this level" control (backend supports `force`); show a level's model/date.
+  3. More panel buttons (user wants a button group): e.g. trace a flow through this part's
+     diagram, show sub-parts inline.
+  4. Chat: reuse Claude Code sessions (`--resume`) to avoid re-reading code each turn.
+  5. Better entry-point detection for non-Python; optional tree-sitter parsers.
+- Known limitations: regex indexing misses some symbols/imports; job state is in-memory (results
+  persist); no auth — bind to localhost only; chat agent is read-only by design.

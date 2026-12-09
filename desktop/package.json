@@ -1,0 +1,90 @@
+{
+  "name": "codeviz-desktop",
+  "productName": "Codeviz",
+  "version": "0.5.0",
+  "description": "Desktop shell for codeviz: starts the local backend and shows the UI in a native window.",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build": "node scripts/check-load.js && node scripts/write-project-path.js && electron-builder --mac --dir",
+    "install-app": "node scripts/install-app.js",
+    "release": "node scripts/check-load.js && node scripts/release.js",
+    "check": "node scripts/check-load.js"
+  },
+  "build": {
+    "appId": "dev.codeviz.desktop",
+    "productName": "Codeviz",
+    "files": [
+      "main.js",
+      "preload.js",
+      "splash.html",
+      "project.json"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false
+    },
+    "protocols": [
+      {
+        "name": "Codeviz",
+        "schemes": [
+          "codeviz"
+        ]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "../codeviz",
+        "to": "backend/codeviz",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
+      },
+      {
+        "from": "../web",
+        "to": "backend/web"
+      },
+      {
+        "from": "../docs",
+        "to": "backend/docs"
+      },
+      {
+        "from": "../examples",
+        "to": "backend/examples",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
+      },
+      {
+        "from": "../pyproject.toml",
+        "to": "backend/pyproject.toml"
+      },
+      {
+        "from": "../uv.lock",
+        "to": "backend/uv.lock"
+      },
+      {
+        "from": "../README.md",
+        "to": "backend/README.md"
+      }
+    ]
+  },
+  "devDependencies": {
+    "electron": "^45.6.2",
+    "electron-builder": "^26.18.0"
+  }
+}

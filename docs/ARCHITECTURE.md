@@ -1,0 +1,112 @@
+# Architecture
+
+_Last updated: 2026-12-08 (v0.5: custom data location / iCloud D-018). Update this file whenever a
+module boundary, interface or data contract changes, and add an entry to `DECISIONS.md` explaining why._
+
+## Product shape (D-011)
+
+```
+ [repo ▾]  Overview › Scheduler                                   [Claude · subscription ▾]
+┌───────────────────────────────────────────────┬──────────────────────────────┐
+│  zoomable diagram of one level (labels only)  │ Part name · tagline       ✕  │
+│  click card  → select, open panel             │ [Explain] [Chat]   [Dive in] │
+│  ⧉ on card   → dive: that part's own diagram  │ Explain: bullets, interfaces,│
+│  breadcrumbs → back up                        │ key terms · Chat: agent with │
+│                                               │ the selected part as context │
+└───────────────────────────────────────────────┴──────────────────────────────┘
+```
+
+A **path** names a place in the diagram: `""` = top level, `scheduler` = the level inside part
+`scheduler`, `scheduler/policy` one deeper. Levels are generated on first visit and cached; a chat is
+keyed by the selected part's path.
+
+## Pipeline
+
+```
+ source (path | git URL) ─ sources.resolve_source ─► repo on disk ─ indexer.analyze_repo ─► index ─► store
+                                                                                          │
+   UI asks for level at path P ─► server.resolve_chain(P) (parent Parts from cached levels)
+                               ─► explain.generate_level(provider, index, chain, parent=parent level) ─► Level ─► store
+   UI chat on part path P      ─► explain.chat_turn(provider, index, chain, history) ─► reply ─► store
+                                      │ outline scoped to the part (indexer.outline_for_llm(scope=))
+                                      └ read-only repo tools (explain.repo_tools) / Claude Code Read·Grep·Glob
+```
+
+Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); the UI polls
+`/api/jobs/{id}` and streams the job log (tool steps) into the busy overlay / chat.
+
+## Modules and interfaces
+
+| Module | Responsibility | Interface (what callers rely on) | Replace / extend by |
+|---|---|---|---|
+| `codeviz/sources.py` | Turn user input into a local dir | `resolve_source(source, clone_dir, emit, update) -> Path` | Add other VCS/archives here |
+| `codeviz/indexer/` | Static index of a repo | `analyze_repo(path, include_tests, include, languages) -> dict` | New language: a module with `parse()`/`resolve()` like `regex_langs.py`, dispatched from `core.py` |
+| `indexer/model.py` | Index data model | `ModuleInfo/ClassInfo/FuncInfo` → JSON contract | Add fields with defaults only |
+| `indexer/python_lang.py` | Precise Python parsing (`ast`) | `parse`, `resolve`, `package_roots`, `approx_loc` | — |
+| `indexer/regex_langs.py` | Heuristic JS/TS, Go, Rust, Java/Kotlin, C/C++/CUDA | `parse(file, repo, lang, text)`, `resolve(repo, modules, raw)` | Swap a language for tree-sitter behind the same signature |
+| `indexer/views.py` | Scoping + LLM outline | `assign_groups(index, {id: [prefixes]})`, `modules_in_scope(index, prefixes)`, `outline_for_llm(index, max_chars, scope)` | — |
+| `codeviz/llm/` | LLM vendors | `Provider.structured(system, user, schema, emit)`, `Provider.chat(system, history, tools, run_tool, emit, workdir)`, `Provider.list_models()`; `make_provider(ProviderConfig)`; `PRESETS`; `inline_schema` | New vendor: subclass `Provider`, register in `make_provider` + `PRESETS` |
+| `llm/claude_code.py` | Claude subscription via `claude -p` (read-only Read/Grep/Glob, isolated temp cwd) | same `Provider` interface; uses `workdir` | — |
+| `llm/plugins.py` | Provider plugins: discovery, `CommandProvider` (codeviz-provider/1 over stdin/stdout), Python plugins | `discover(dirs) -> [PluginInfo]`, `make_plugin_provider(cfg, plugins)`, `default_plugin_dirs(home)`; protocol in docs/PLUGINS.md | New plugin kinds here |
+| `llm/fake.py` | Test double | `FakeProvider(responses, tool_script, reply)` | — |
+| `codeviz/explain/` | Diagram levels + conversations | `generate_level(provider, index, chain, emit) -> Level`, `chat_turn(provider, index, chain, history, emit) -> str` | New panel feature: a task here + route + a button in the panel bar |
+| `explain/schemas.py` | Output contract (LLM ↔ UI) | `Level`, `Part`, `Explain`, `Link` | Changing fields = change prompts, UI and tests together |
+| `explain/repo_tools.py` | Read-only, path-confined repo access for API providers | `TOOL_SPECS`, `RepoTools(index).run(name, args)` | Add tools here; keep them read-only |
+| `codeviz/settings.py` | Local app settings: data folder location | `AppSettings(home).data_dir / set_data_dir()`, `icloud_suggestion()`, `describe_folder(path)` | — |
+| `codeviz/store.py` | Persistence (data folder may be in iCloud; evicted files are downloaded on read) | `save_repo/index/meta/list_repos`, `get_level/save_level`, `get_chat/save_chat/delete_chat` (all keyed by path), `relocate(new_root, mode)`, `delete_repo` | Swap for SQLite etc. behind the same methods |
+| `codeviz/jobs.py` | Background execution | `JobManager.submit(kind, title, fn(emit)) -> Job` | — |
+| `codeviz/server.py` | HTTP wiring only | `create_app(store, jobs, clone_dir, provider_factory, plugin_dirs, settings)` (wraps the factory to resolve `kind="plugin"`) | Keep logic out of routes |
+| `web/` | UI (plain JS; CDN: dagre for layout, marked + DOMPurify for chat markdown) | JSON API below; deep links `#repo=…`/`#open=…`/`#settings=…` | — |
+| `desktop/` | Electron shell: spawns the backend via `uv`, native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bundle Python here to drop the project/uv dependency |
+
+## HTTP API
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/health` | Identity/liveness for integrations: `{ok, app, api}` |
+| `POST /api/open` `{source}` | Open by path/git URL: repo id if already indexed, else an index job |
+| `GET /api/presets` | Provider presets (+ whether their key env var is set) + one `plugin:<id>` preset per working plugin |
+| `GET /api/settings` | `{data_dir, default_data_dir, icloud_suggestion, clone_dir, plugin_dirs, configurable}` |
+| `GET /api/settings/inspect?path=` | Does a folder already hold Codeviz data? `{exists, has_data, codebases, in_icloud}` |
+| `POST /api/settings/data-location` `{path, mode: move\|copy\|use}` | Switch the data folder (409 while jobs run or if move/copy target has data) |
+| `GET /api/plugins` | `{dirs, plugins: [{id, label, type, path, models, note, error}]}` |
+| `DELETE /api/repos/{id}` | Forget a codebase (index, levels, chats); never touches the source |
+| `POST /api/models` | List models for a provider config |
+| `GET/POST /api/repos` | List repos / add (job: clone + index) |
+| `GET /api/repos/{id}` | Repo meta + stats |
+| `GET /api/repos/{id}/level?path=` | Cached level (404 if not generated yet) |
+| `POST /api/repos/{id}/level` `{provider, path, force}` | Job → Level (cached; concurrent requests for the same path share a job; 400 if the part can't be dived into) |
+| `GET /api/repos/{id}/chat?path=` | Conversation for a part (empty if none) |
+| `POST /api/repos/{id}/chat` `{provider, path, message}` | Job → updated conversation |
+| `DELETE /api/repos/{id}/chat?path=` | Reset a conversation |
+| `GET /api/jobs/{id}` | Job status, progress log, result |
+
+## Data contracts
+
+Level (per path):
+```
+{title, parts: [{id, name, tagline, kind: service|subsystem|library|data|interface|external,
+                 packages: [group keys], can_dive,
+                 explain: {what: [..], interfaces: [{name, kind, description}], key_terms: [..]}}],
+ links: [{source, target, label, mechanism}],
+ external_links: [{external, part, direction: in|out, label}]}      # empty at the top level
+```
+Stored as `{"meta": {provider, model, path, created_at, externals?: [{id, name, tagline, kind, index}]},
+"result": Level}` — `model` is the model that actually answered; `externals` are the parent-level
+neighbours referenced by `external_links`.
+Chat: `{"meta": {...}, "messages": [{role, content, model?}]}`.
+
+Index (abridged): `{repo, repo_name, fingerprint, options, python_packages, languages, stats,
+modules: {name: {name, path, lang, parts, ns, loc, doc, imports, ext_imports, classes, functions,
+is_entry, entry_reasons, parse_error, fan_in}}}`. `parts` + `ns` define group keys (`ns="py"`:
+dotted package names like `sglang.srt.managers`; `ns="path"`: directories like `rust/sglang-server`).
+A Part's `packages` are group-key prefixes; `modules_in_scope` maps them to modules, which scopes
+dives and chat context.
+
+## Testing
+
+`uv run pytest` — fully offline. `tests/conftest.py` builds a tiny multi-language repo and canned
+Level output. Provider logic is tested with scripted stand-ins for the vendor SDK clients
+(`test_providers.py`) and a fake `claude` executable (`test_claude_code.py`); tasks and the HTTP
+API with `FakeProvider`. Not automated: live LLM calls and browser rendering (see AGENTS.md →
+"Manual checks").

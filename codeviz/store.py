@@ -1,0 +1,151 @@
+"""On-disk persistence for indexes, diagram levels and conversations.
+
+Layout (under the data dir, default ./.codeviz-data):
+    repos/<repo_id>/meta.json             source, path, options, timestamps
+    repos/<repo_id>/index.json            static index (indexer JSON contract)
+    repos/<repo_id>/levels/<key>.json     {"meta", "result": Level} per diagram path
+    repos/<repo_id>/chats/<key>.json      {"meta", "messages": [...]} per part path
+
+A *path* names a place in the zoomable diagram: "" is the top level, "frontend" is the
+level inside part "frontend", "frontend/tokenizer" one level deeper. Chats are keyed by the
+selected part's path (its parent level path + "/" + part id). API keys are never stored.
+
+The data dir may live in iCloud Drive (D-018). With "Optimize Mac Storage", iCloud can evict a
+file, leaving a `.<name>.icloud` placeholder; reads then ask macOS to download it (`brctl
+download`) and wait. All files are plain JSON written atomically (tmp + rename).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+ICLOUD_WAIT_S = 30
+
+
+def _placeholder(path: Path) -> Path:
+    return path.with_name(f".{path.name}.icloud")
+
+
+def materialize(path: Path, download=None) -> bool:
+    """True if `path` is readable, downloading it first if iCloud evicted it."""
+    if path.exists():
+        return True
+    if not _placeholder(path).exists():
+        return False
+    (download or _brctl_download)(path)
+    deadline = time.time() + ICLOUD_WAIT_S
+    while time.time() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.2)
+    return path.exists()
+
+
+def _brctl_download(path: Path) -> None:
+    subprocess.run(["brctl", "download", str(path)], capture_output=True, timeout=10, check=False)
+
+
+def repo_id_for(path: str) -> str:
+    p = Path(path).resolve()
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", p.name).strip("-").lower() or "repo"
+    return f"{slug}-{hashlib.sha1(str(p).encode()).hexdigest()[:8]}"
+
+
+def path_key(path: str) -> str:
+    path = path.strip("/")
+    return "root" if not path else "p-" + hashlib.sha1(path.encode()).hexdigest()[:16]
+
+
+class Store:
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        (self.root / "repos").mkdir(parents=True, exist_ok=True)
+
+    def relocate(self, new_root: str | Path, mode: str) -> None:
+        """Switch the data dir. mode: "move" (copy here, then delete the old copy), "copy"
+        (keep the old copy), or "use" (adopt whatever is already at new_root)."""
+        new_root = Path(new_root)
+        old = self.root
+        if mode in ("move", "copy") and new_root.resolve() != old.resolve():
+            shutil.copytree(old, new_root, dirs_exist_ok=True)
+            if mode == "move":
+                shutil.rmtree(old, ignore_errors=True)
+        self.root = new_root
+        (self.root / "repos").mkdir(parents=True, exist_ok=True)
+
+    def _dir(self, repo_id: str) -> Path:
+        if not re.fullmatch(r"[a-z0-9_-]+", repo_id):
+            raise ValueError("bad repo id")
+        return self.root / "repos" / repo_id
+
+    @staticmethod
+    def _write(path: Path, data) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+
+    @staticmethod
+    def _read(path: Path):
+        return json.loads(path.read_text()) if materialize(path) else None
+
+    # ---- repos
+    def save_repo(self, meta: dict, index: dict) -> str:
+        rid = repo_id_for(index["repo"])
+        d = self._dir(rid)
+        self._write(d / "index.json", index)
+        self._write(d / "meta.json", {**meta, "id": rid, "repo_name": index["repo_name"],
+                                      "path": index["repo"], "indexed_at": time.time(),
+                                      "stats": index["stats"], "languages": index["languages"]})
+        return rid
+
+    def list_repos(self) -> list[dict]:
+        out = []
+        for d in (self.root / "repos").iterdir():
+            if d.is_dir() and (meta := self._read(d / "meta.json")):
+                out.append(meta)
+        return sorted(out, key=lambda m: -m.get("indexed_at", 0))
+
+    def meta(self, repo_id: str) -> dict:
+        return self._read(self._dir(repo_id) / "meta.json")
+
+    def index(self, repo_id: str) -> dict:
+        return self._read(self._dir(repo_id) / "index.json")
+
+    def delete_repo(self, repo_id: str) -> None:
+        """Forget a codebase: its index, levels and chats. Never touches the source folder."""
+        import shutil
+        shutil.rmtree(self._dir(repo_id), ignore_errors=True)
+
+    def has_repo(self, repo_id: str) -> bool:
+        p = self._dir(repo_id) / "index.json"
+        return p.exists() or _placeholder(p).exists()
+
+    # ---- diagram levels
+    def get_level(self, repo_id: str, path: str) -> dict | None:
+        return self._read(self._dir(repo_id) / "levels" / f"{path_key(path)}.json")
+
+    def save_level(self, repo_id: str, path: str, meta: dict, level: dict) -> dict:
+        rec = {"meta": {**meta, "path": path.strip("/"), "created_at": time.time()}, "result": level}
+        self._write(self._dir(repo_id) / "levels" / f"{path_key(path)}.json", rec)
+        return rec
+
+    # ---- conversations
+    def get_chat(self, repo_id: str, path: str) -> dict:
+        return (self._read(self._dir(repo_id) / "chats" / f"{path_key(path)}.json")
+                or {"meta": {"path": path.strip("/")}, "messages": []})
+
+    def save_chat(self, repo_id: str, path: str, messages: list[dict], meta: dict | None = None) -> dict:
+        rec = {"meta": {**(meta or {}), "path": path.strip("/"), "updated_at": time.time()},
+               "messages": messages}
+        self._write(self._dir(repo_id) / "chats" / f"{path_key(path)}.json", rec)
+        return rec
+
+    def delete_chat(self, repo_id: str, path: str) -> None:
+        (self._dir(repo_id) / "chats" / f"{path_key(path)}.json").unlink(missing_ok=True)

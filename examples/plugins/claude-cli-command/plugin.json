@@ -1,0 +1,8 @@
+{
+  "id": "claude-cli-example",
+  "label": "Claude CLI (example command plugin)",
+  "protocol": "codeviz-provider/1",
+  "command": ["python3", "adapter.py"],
+  "models": ["default", "opus", "sonnet"],
+  "note": "Template: wraps the `claude` CLI. Copy this folder and change CLI in adapter.py to wrap an internal Codex / Claude Code build."
+}
