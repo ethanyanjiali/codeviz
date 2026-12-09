@@ -113,10 +113,9 @@ function syncProviderForm() {
   $("#pvEffort").value = pv.effort || "";
   $("#pvKey").value = state.apiKey;
   $("#pvBaseRow").classList.toggle("hidden", pv.kind !== "openai_compat");
-  $("#pvKeyRow").classList.toggle("hidden", pv.kind === "claude_code" || pv.kind === "plugin");
+  $("#pvKeyRow").classList.toggle("hidden", !!p?.cli || pv.kind === "plugin");
   $("#pvNote").textContent = p?.note || (p?.api_key_env ? `Key from $${p.api_key_env}${p.key_present ? " (found)" : " (not set)"}` : "");
-  const short = pv.kind === "claude_code" ? "Claude · subscription" : pv.kind === "anthropic" ? "Claude API"
-    : (p?.label || pv.plugin || pv.kind).split(" (")[0];
+  const short = p?.short || (pv.kind === "anthropic" ? "Claude API" : (p?.label || pv.plugin || pv.kind).split(" (")[0]);
   $("#modelName").textContent = pv.model && pv.model !== "default" ? `${short} · ${pv.model}` : short;
   api("/api/models", { method: "POST", body: { ...providerBody(), model: pv.model || "-" } })
     .then((r) => { $("#pvModels").innerHTML = r.models.map((m) => `<option value="${esc(m)}">`).join(""); })

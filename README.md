@@ -12,7 +12,8 @@ quickly understand its **system design** — without reading source code unless 
 
 Works on any repository (local path or git URL). Python is parsed precisely; JS/TS, Go,
 Rust, Java/Kotlin and C/C++/CUDA are indexed heuristically. The LLM provider is
-selectable: your Claude subscription (via Claude Code), the Anthropic API, or any OpenAI-compatible endpoint (OpenAI, Gemini,
+selectable: your Claude subscription (via Claude Code), your ChatGPT plan (via Codex CLI), Google
+account (via Antigravity CLI), Grok (via Grok Build CLI), the Anthropic API, or any OpenAI-compatible endpoint (OpenAI, Gemini,
 OpenRouter, Ollama, self-hosted vLLM/SGLang).
 
 ## Download (macOS, Apple Silicon)
@@ -20,10 +21,11 @@ OpenRouter, Ollama, self-hosted vLLM/SGLang).
 1. Get `Codeviz-<version>-mac-arm64.zip` from the [latest release](../../releases/latest) and unzip it.
 2. Move **Codeviz.app** to Applications. It is not notarized, so the first time right-click → **Open**
    (or run `xattr -dr com.apple.quarantine /Applications/Codeviz.app`).
-3. Install [uv](https://docs.astral.sh/uv/) (`brew install uv`) — Codeviz uses it to run its bundled
-   backend; Python is fetched automatically on first launch.
+3. Open it. Nothing else to install: the app carries its own [uv](https://docs.astral.sh/uv/),
+   which downloads Python and the backend's packages on first launch (needs internet once; the
+   splash screen says so while it works).
 4. For the default provider (your Claude subscription), install Claude Code and log in with
-   `/login`; or choose another provider / plugin in Settings → Model.
+   `/login`; or use Codex / Antigravity / Grok CLIs, an API key, or a plugin (Settings → Model).
 
 ## Desktop app from source (macOS)
 
@@ -47,6 +49,8 @@ Credentials, depending on the provider you pick in the UI:
 - **Claude subscription (Pro/Max)**: the default. Uses the Claude Code CLI (`claude`), so log in
   to Claude Code with your claude.ai account (`/login` inside `claude`). Counts toward your
   plan's usage limits. Make sure `ANTHROPIC_API_KEY` isn't exported, or Claude Code uses it instead.
+- **Codex / Antigravity / Grok Build CLIs**: install the CLI and sign in (`codex login`, `agy`,
+  `grok login`). Codeviz runs it headless and read-only; usage counts toward that account's plan.
 - **Anthropic API** (Console billing): `ant auth login` or `export ANTHROPIC_API_KEY=...`.
 - **OpenAI-compatible**: the preset's env var (`OPENAI_API_KEY`, `GEMINI_API_KEY`, …) or a key
   typed into the UI.

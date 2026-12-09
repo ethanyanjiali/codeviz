@@ -23,9 +23,14 @@ const path = require("node:path");
 //   4. release build: the backend bundled in the app (Contents/Resources/backend)
 // (Declared before PROJECT_DIR: resolveProjectDir() reads them at load time.)
 const BUNDLED_BACKEND = path.join(process.resourcesPath || "", "backend");
+// Release builds ship their own uv (D-022) so a fresh Mac needs nothing preinstalled.
+const BUNDLED_UV = path.join(process.resourcesPath || "", "vendor", "uv");
 const USING_BUNDLE = !process.env.CODEVIZ_PROJECT && app.isPackaged
   && !fs.existsSync(path.join(__dirname, "project.json")) && fs.existsSync(BUNDLED_BACKEND);
 const PROJECT_DIR = resolveProjectDir();
+// CODEVIZ_USER_DATA: alternate data folder (used to test a "fresh machine" launch without
+// touching the real one).
+if (process.env.CODEVIZ_USER_DATA) app.setPath("userData", process.env.CODEVIZ_USER_DATA);
 const DATA_DIR = app.getPath("userData");                 // ~/Library/Application Support/Codeviz
 const DISCOVERY = path.join(DATA_DIR, "server.json");
 
@@ -125,7 +130,10 @@ async function startBackend() {
   importExistingData();
   const port = await freePort();
   const shellPath = loginShellPath();
-  dlog(`port=${port} PATH has uv: ${shellPath.split(":").some((d) => fs.existsSync(path.join(d, "uv")))}`);
+  const uvBin = app.isPackaged && fs.existsSync(BUNDLED_UV) ? BUNDLED_UV : "uv";
+  dlog(`port=${port} uv=${uvBin} PATH has uv: ${shellPath.split(":").some((d) => fs.existsSync(path.join(d, "uv")))}`);
+  const firstRun = USING_BUNDLE && !fs.existsSync(path.join(DATA_DIR, "venv"));
+  if (firstRun) setSplash("First launch: setting up Python and packages (a minute or two)…");
   const env = { ...process.env, PATH: shellPath, CODEVIZ_HOME: DATA_DIR, PYTHONUNBUFFERED: "1" };
   const uvArgs = ["run", "--project", PROJECT_DIR];
   if (USING_BUNDLE) {
@@ -135,12 +143,13 @@ async function startBackend() {
     uvArgs.push("--frozen");
   }
   const log = fs.openSync(path.join(DATA_DIR, "backend.log"), "a");
-  dlog(`spawn: uv ${uvArgs.join(" ")} codeviz --port ${port}`);
-  backend = spawn("uv", [...uvArgs, "codeviz", "--port", String(port)],
+  dlog(`spawn: ${uvBin} ${uvArgs.join(" ")} codeviz --port ${port}`);
+  backend = spawn(uvBin, [...uvArgs, "codeviz", "--port", String(port)],
     { cwd: PROJECT_DIR, env, stdio: ["ignore", log, log], detached: true });
   backend.on("error", (err) => {                         // e.g. `uv` not installed
     dlog(`spawn error: ${err.message}`);
-    dialog.showErrorBox("Codeviz needs uv", `Couldn't run uv (${err.message}). Install it with: brew install uv`);
+    dialog.showErrorBox("Codeviz couldn't start its backend",
+      `Couldn't run ${uvBin} (${err.message}).` + (uvBin === "uv" ? " Install uv with: brew install uv" : ""));
     app.isQuitting = true;
     app.quit();
   });
@@ -154,16 +163,25 @@ async function startBackend() {
     }
   });
   const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 240; i++) {                            // up to ~60 s (first run may sync deps)
+  // First run on a fresh Mac downloads Python + dependencies: allow up to 10 minutes.
+  const deadline = Date.now() + (firstRun ? 600 : 120) * 1000;
+  for (let up = false; !up;) {
     try {
-      const r = await fetch(`${url}/api/health`);
-      if (r.ok) break;
+      up = (await fetch(`${url}/api/health`)).ok;
     } catch { /* not up yet */ }
     if (!backend) throw new Error("backend exited during startup");
-    await new Promise((r) => setTimeout(r, 250));
+    if (!up && Date.now() > deadline) throw new Error("backend did not start in time");
+    if (!up) await new Promise((r) => setTimeout(r, 250));
   }
   fs.writeFileSync(DISCOVERY, JSON.stringify({ url, port, pid: process.pid, api: 1 }, null, 2));
   return url;
+}
+
+function setSplash(text) {
+  if (!win) return;
+  const js = `(() => { const el = document.getElementById("status"); if (el) el.textContent = ${JSON.stringify(text)}; })()`;
+  const run = () => win && win.webContents.executeJavaScript(js).catch(() => {});
+  if (win.webContents.isLoading()) win.webContents.once("did-finish-load", run); else run();
 }
 
 function stopBackend() {
@@ -232,7 +250,8 @@ if (!app.requestSingleInstanceLock()) {
     } catch (err) {
       dialog.showErrorBox("Codeviz couldn't start",
         `${err.message}\n\nProject folder: ${PROJECT_DIR}\nLog: ${path.join(DATA_DIR, "backend.log")}\n` +
-        "Codeviz needs `uv` (brew install uv) and the project folder above.");
+        (USING_BUNDLE ? "The first launch needs an internet connection to download Python and packages."
+                      : "Codeviz needs `uv` (brew install uv) and the project folder above."));
       app.quit();
       return;
     }
