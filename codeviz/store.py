@@ -102,7 +102,8 @@ class Store:
         self._write(d / "index.json", index)
         self._write(d / "meta.json", {**meta, "id": rid, "repo_name": index["repo_name"],
                                       "path": index["repo"], "indexed_at": time.time(),
-                                      "stats": index["stats"], "languages": index["languages"]})
+                                      "stats": index["stats"], "languages": index["languages"],
+                                      "revision": index.get("revision")})
         return rid
 
     def list_repos(self) -> list[dict]:

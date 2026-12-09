@@ -27,6 +27,13 @@ OpenRouter, Ollama, self-hosted vLLM/SGLang).
 4. For the default provider (your Claude subscription), install Claude Code and log in with
    `/login`; or use Codex / Antigravity / Grok CLIs, an API key, or a plugin (Settings → Model).
 
+## Remote dev boxes
+
+For repos that live on a remote machine (say a Chromium- or LLVM-sized checkout on a cloud VM),
+Settings → **Connections** runs Codeviz's backend on the box over SSH and shows it in a window on
+your Mac — indexing, search and AI run on the box, nothing from it is stored on the Mac. The box
+needs Python 3.13+ and SSH access; no package index. See [docs/REMOTE.md](docs/REMOTE.md).
+
 ## Desktop app from source (macOS)
 
 ```sh

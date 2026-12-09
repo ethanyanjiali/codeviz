@@ -41,6 +41,7 @@
     <nav id="crumbs" class="crumbs" aria-label="Diagram level"></nav>
   </div>
   <div class="cluster glass">
+    <span id="connPill" class="pill conn-pill hidden" title=""><i class="ic" data-ic="server"></i><span id="connName"></span></span>
     <button id="askBtn" class="pill" title="Ask about the whole codebase"><i class="ic" data-ic="chat"></i><span>Ask</span></button>
     <div id="modeSeg" class="seg mode-seg" role="tablist" aria-label="View">
       <span class="seg-ind"></span>
@@ -53,6 +54,8 @@
     </button>
   </div>
 </header>
+
+<div id="connBanner" class="conn-banner glass hidden" role="status"></div>
 
 <!-- Repo popover -->
 <div id="repoPop" class="popover glass hidden" style="left:16px">
@@ -103,6 +106,7 @@
       <a data-sec="codebases" class="on">Codebases</a>
       <a data-sec="model">Model</a>
       <a data-sec="plugins">Plugins</a>
+      <a data-sec="connections" id="navConnections" class="hidden">Connections</a>
       <a data-sec="storage">Storage</a>
       <a data-sec="appearance">Appearance</a>
       <a data-sec="updates">Updates<span id="updNavDot" class="upd-dot hidden"></span></a>
@@ -157,6 +161,38 @@
           </div>
         </div>
         <div id="plList" class="pl-list"></div>
+      </section>
+
+      <section data-sec="connections" class="hidden">
+        <h2>Connections</h2>
+        <p class="lead-note">Run Codeviz on a remote dev box over SSH — for repos too big to pull to this Mac (think a
+          Chromium- or LLVM-sized checkout on a cloud VM). Indexing, search and AI run on the box; this Mac only
+          shows the window. Nothing from the box is stored on this Mac.</p>
+        <div id="cnList" class="cn-list"></div>
+        <form id="cnForm" class="store-card cn-form">
+          <div class="cmd-label" id="cnFormTitle">Add a dev box</div>
+          <input type="hidden" id="cnId">
+          <label class="field"><span>SSH host — an alias from your SSH config, or user@host</span>
+            <input id="cnHost" placeholder="devbox" spellcheck="false" autocomplete="off" required></label>
+          <label class="field"><span>Name (optional)</span><input id="cnName" placeholder="My dev box" autocomplete="off"></label>
+          <label class="field"><span>Source folders on the box — one per line. Codeviz can only read inside these.</span>
+            <textarea id="cnRoots" rows="2" placeholder="~/src/llvm-project" spellcheck="false" required></textarea></label>
+          <div class="field"><span>AI providers approved for this code — run on the box with its own sign-in. None = browse only.</span>
+            <div class="cn-provs" id="cnProvs"></div>
+            <input id="cnProvExtra" placeholder="more ids, comma-separated: plugin:my-gateway, openai_compat=https://llm.example.com/v1" spellcheck="false"></div>
+          <div class="field"><span>Chat agent may use (shell is never allowed on a remote box)</span>
+            <div class="cn-provs"><label><input type="checkbox" data-ccap="web"> Web search &amp; fetch</label>
+              <label><input type="checkbox" data-ccap="mcp"> The box's MCP servers</label></div></div>
+          <details class="cn-adv"><summary>Advanced</summary>
+            <label class="field"><span>Python on the box (3.13+; default: first python3.14/3.13/python3 on PATH)</span>
+              <input id="cnPython" placeholder="/usr/bin/python3.14" spellcheck="false"></label></details>
+          <div class="store-actions"><button class="btn primary sm" id="cnSave">Save</button>
+            <button type="button" class="btn sm ghost hidden" id="cnCancel">Cancel</button></div>
+          <div id="cnErr"></div>
+        </form>
+        <p class="note">Host keys are always verified — if Codeviz says the host key isn't known, run <code>ssh devbox</code>
+          once in Terminal. The first connect copies Codeviz (with its Python packages) to <code>~/.codeviz</code> on the box;
+          the box needs no package index. See docs/REMOTE.md.</p>
       </section>
 
       <section data-sec="storage" class="hidden">

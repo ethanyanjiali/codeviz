@@ -66,7 +66,8 @@ def test_end_to_end_with_fake_provider(tmp_path, mini_repo, canned):
 def test_open_endpoint(tmp_path, mini_repo, canned):
     c = TestClient(create_app(Store(tmp_path / "data"), JobManager(), tmp_path / "clones",
                               provider_factory=lambda cfg: FakeProvider(canned)))
-    assert c.get("/api/health").json() == {"ok": True, "app": "codeviz", "api": 1}
+    h = c.get("/api/health").json()
+    assert h["ok"] and h["app"] == "codeviz" and h["api"] == 1 and h["mode"] == "local"
     first = c.post("/api/open", json={"source": str(mini_repo)}).json()
     assert "id" in first and not first.get("cached")                      # not indexed yet -> job
     rid = wait(c, first)["repo_id"]

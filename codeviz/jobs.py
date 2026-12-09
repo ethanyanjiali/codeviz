@@ -21,7 +21,8 @@ class Job:
         self.id = uuid.uuid4().hex[:12]
         self.kind = kind
         self.title = title
-        self.status = "queued"      # queued | running | done | error
+        self.status = "queued"      # queued | running | done | error | cancelled
+        self.cancelled = False
         self.log: list[str] = []
         self.result = None
         self.error: str | None = None
@@ -30,6 +31,11 @@ class Job:
         self._lock = threading.Lock()
 
     def emit(self, line: str) -> None:
+        if self.cancelled:                 # cooperative cancel (D-030): work stops at its next emit
+            raise JobCancelled()
+        self._append(line)
+
+    def _append(self, line: str) -> None:
         with self._lock:
             self.log.append(line)
             del self.log[:-MAX_LOG]
@@ -40,6 +46,10 @@ class Job:
                     "log": list(self.log), "result": self.result, "error": self.error,
                     "error_info": self.error_info,
                     "created": self.created}
+
+
+class JobCancelled(Exception):
+    """Raised inside a job's work when the user cancelled it."""
 
 
 class JobManager:
@@ -57,17 +67,28 @@ class JobManager:
             try:
                 job.result = fn(job.emit)
                 job.status = "done"
+            except JobCancelled:
+                job.error = "Cancelled"
+                job.status = "cancelled"
+                return
             except Exception as e:
                 job.error = str(e) or type(e).__name__
-                job.emit("ERROR: " + job.error)
+                job._append("ERROR: " + job.error)
                 if hasattr(e, "to_info"):
                     job.error_info = e.to_info()      # expected failure: no traceback noise
                 else:
-                    job.emit(traceback.format_exc(limit=3))
+                    job._append(traceback.format_exc(limit=3))
                 job.status = "error"
 
         self.pool.submit(run)
         return job
+
+    def cancel(self, job_id: str) -> bool:
+        job = self.jobs.get(job_id)
+        if not job or job.status not in ("queued", "running"):
+            return False
+        job.cancelled = True
+        return True
 
     def get(self, job_id: str) -> Job | None:
         return self.jobs.get(job_id)

@@ -6,6 +6,58 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-030 · 2026-12-09 · Remote dev boxes (PLAN-0.8 Phase 1); chat answers link to code
+**Decision:** the backend can run on a remote dev box over SSH; the Mac shows it in its own window.
+AI runs on the box (Phase 2 — AI on the Mac via a narrow MCP — and Phase 3 declarations are deferred
+until this path is proven). Details: docs/REMOTE.md, docs/PLAN-0.8.md.
+- **Backend (`codeviz serve --remote`, `codeviz/remote.py`)**: loopback only; per-launch token on
+  every route but `/api/health` (header `X-Codeviz-Token`, read from a 0600 file, re-read on change
+  so reconnects rotate it without a restart); codebases only under `--root`s (no git, no `..`,
+  no symlinks); `safe_path` now rejects absolute paths, `..` and symlinks in every mode; approved
+  providers only (`--allow-provider`), never API keys from the Mac; chat capability ceiling
+  (`--caps web,mcp`; shell never); browse-only when nothing is approved; HTTP access log off.
+- **Protocol separate from app version**: health reports `protocol {codeviz-remote, 1}` + `features`
+  + `boot_id`; the app checks protocol and required features at connect.
+- **Install without GitHub or a package index on the box**: the Mac builds a bundle (backend source
+  + `uv pip install --target --python-platform … --python-version … --require-hashes` from uv.lock),
+  caches it, streams it over SSH; the box verifies sha256 before unpacking into
+  `~/.codeviz/bundles/<sha>/` and runs it with `python3 -s` + `PYTHONPATH` (no venv, no system change).
+- **Revision-aware identity**: the index records `revision` (git/Sapling/Mercurial, with timeouts) and
+  it is part of the fingerprint; levels record the revision they describe; the UI marks levels whose
+  revision differs from the current index.
+- **Budgets + cancel**: indexing walks are capped (`Budget`: entries + seconds, progress through the
+  job's emit, which raises on cancel; over budget ⇒ `UserError` "too large" naming subfolders);
+  search is streamed with a 15 s budget; `POST /api/jobs/{id}/cancel`; a Cancel link while indexing.
+- **Lifecycle**: `~/.codeviz/run/{server.json, backend.log, token}` (0600, dir 0700); a running backend
+  is reused only if alive and started with the same bundle + roots/providers/caps (launch id); port 0
+  avoids conflicts; the tunnel is watched and re-established with backoff; the UI distinguishes
+  "reconnecting" (banner) from "backend restarted, job lost" (404 on a job).
+- **Desktop (`desktop/remote.js`)**: system `ssh` with `BatchMode=yes`, `StrictHostKeyChecking=yes`
+  (unknown host ⇒ "connect once in Terminal"), hosts validated (no option injection), scripts run
+  under `sh -c` so the box's login shell doesn't matter; each connection gets its own window on an
+  in-memory session, and only that session's requests to that address get the token header.
+  Connections (no secrets) in `<userData>/connections.json` (0600). Settings → Connections.
+- **Data boundary**: no local clone and no persistent source mirror on the Mac. What the window renders
+  (file views, search excerpts, diagrams, chat) crosses the tunnel transiently; indexes, diagrams and
+  chats stay on the box, so they never reach the Mac's (possibly iCloud) data folder; logs carry no
+  tokens or source.
+- **Chat answers link to code**: inline code, `path:line[-end]` / `#L` references and markdown links
+  to repo files in assistant messages become links after `POST /resolve` confirms them (bare file
+  names and non-indexed files now resolve too; absolute paths under the repo are trimmed).
+
+**Why:** some repos only exist (or are only practical) on a remote box; copying them is slow,
+sometimes not allowed, and a virtual filesystem may not even support a full walk. Moving the backend
+keeps every existing feature (indexer, browser, agents) unchanged because they still read local
+files — just on the box. The review feedback shaped the security and lifecycle details.
+
+**Verified:** 90 Python + 15 node tests; end-to-end on this Mac with a stand-in `ssh` (runs
+commands under a sandbox home, forwards the port): real bundle build, checksum-verified install,
+backend start, tunnel, token rotation on reconnect, Settings → Connections → Connect → remote window
+browsing, tunnel kill → banner → recovery; no token or source in desktop.log. Not yet run against a
+real Linux box.
+
+---
+
 ## D-029 · 2026-12-09 · Verified code locations from the AI; described Code tab
 **Decision:**
 - **Locators in generated levels**: `InterfaceItem.code` and `Explain.key_code` (up to 4

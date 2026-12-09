@@ -11,17 +11,19 @@ Run: `uv run codeviz` (see codeviz/__main__.py) or `uv run uvicorn codeviz.serve
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 from typing import Callable
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
 from .indexer import analyze_repo, code_highlights, modules_in_scope
+from .indexer.fs import Budget
 from .jobs import JobManager
 from .llm import PRESETS, Provider, ProviderConfig, make_provider
 from .llm.providers import caps
@@ -33,6 +35,8 @@ from .codebrowse import (BrowseError, code_refs, definitions, resolve_locator, f
                          resolve_names, search)
 from .sources import clone_name, is_git_url, normalize_git_url, resolve_source
 from .store import Store, repo_id_for
+from .errors import UserError
+from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -100,8 +104,31 @@ def load_level(data: dict) -> Level:
 
 def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                provider_factory: Callable[[ProviderConfig], Provider] = make_provider,
-               plugin_dirs: list[Path] | None = None, settings: AppSettings | None = None) -> FastAPI:
+               plugin_dirs: list[Path] | None = None, settings: AppSettings | None = None,
+               remote: RemoteConfig | None = None) -> FastAPI:
+    """`remote` switches on remote mode (D-030): token on every request, source roots, approved
+    providers only. None = local mode, unchanged."""
     app = FastAPI(title="codeviz")
+    boot_id = uuid.uuid4().hex[:12]          # changes on every start: lets the UI tell restart from drop
+    gate = TokenGate(remote.token_file) if remote else None
+
+    if gate:
+        @app.middleware("http")
+        async def require_token(request: Request, call_next):
+            if request.url.path not in OPEN_PATHS and not gate.allows(request.headers.get(TOKEN_HEADER)):
+                return JSONResponse({"detail": "Not authorized for this Codeviz backend"}, status_code=401)
+            return await call_next(request)
+
+    @app.exception_handler(UserError)
+    async def user_error(_request: Request, e: UserError):
+        return JSONResponse({"detail": e.title, "error_info": e.to_info()}, status_code=400)
+
+    def provider_cfg(p: "ProviderIn") -> ProviderConfig:
+        """The request's provider, checked against the connection's approvals in remote mode."""
+        if remote:
+            remote.check_provider(p.kind, p.plugin, p.base_url, p.api_key)
+        return p.config()
+
     plugin_dirs = list(plugin_dirs or [])
     if plugin_dirs:
         plugin_dirs[0].mkdir(parents=True, exist_ok=True)
@@ -128,7 +155,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     def presets():
         builtin = [{**p, "key_present": bool(p.get("api_key_env") and os.environ.get(p["api_key_env"]))}
                    for p in PRESETS]
-        return builtin + [p.preset() for p in discover(plugin_dirs) if not p.error]
+        out = builtin + [p.preset() for p in discover(plugin_dirs) if not p.error]
+        if remote:
+            out = [p for p in out if remote.preset_allowed(p)]
+        return out
 
     # ---- settings: data location (D-018)
     def settings_view() -> dict:
@@ -210,11 +240,16 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
     @app.post("/api/repos")
     def add_repo(body: AddRepoIn):
+        if remote:
+            remote.check_source(body.source)        # fail fast, before a job exists
+
         def work(emit):
-            path = resolve_source(body.source, clone_dir, emit, update=body.update)
+            path = remote.check_source(body.source) if remote else resolve_source(body.source, clone_dir, emit, update=body.update)
             emit(f"Indexing {path} …")
+            budget = (Budget(remote.max_entries, remote.scan_seconds, progress=emit) if remote
+                      else Budget(progress=emit))
             index = analyze_repo(str(path), include_tests=body.include_tests,
-                                 include=body.include or None, languages=body.languages or None)
+                                 include=body.include or None, languages=body.languages or None, budget=budget)
             emit(f"Indexed {index['stats']['modules']:,} files, {index['stats']['loc']:,} lines "
                  f"({', '.join(index['languages'])}).")
             rid = store.save_repo({"source": body.source, "options": index["options"]}, index)
@@ -223,14 +258,30 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
     @app.get("/api/health")
     def health():
-        """Liveness + identity check for integrations (see docs/INTEGRATION.md)."""
-        return {"ok": True, "app": "codeviz", "api": 1}
+        """Liveness + identity check for integrations (see docs/INTEGRATION.md). In remote mode this
+        is the only route open without the token: protocol + features for the connect check."""
+        return {"ok": True, "app": "codeviz", "api": 1, "mode": "remote" if remote else "local",
+                "protocol": PROTOCOL, "features": FEATURES, "boot_id": boot_id}
+
+    @app.get("/api/connection")
+    def connection():
+        """Where this backend runs and what it may do (the UI adapts: roots, browse-only)."""
+        if not remote:
+            return {"mode": "local"}
+        import socket
+        return {"mode": "remote", "host": socket.gethostname(), **remote.describe()}
 
     @app.post("/api/open")
     def open_repo(body: OpenIn):
         """Open a codebase by path or git URL: returns the repo id at once if it is already
         indexed, otherwise an indexing job (poll /api/jobs/{id}; its result has repo_id)."""
         src = body.source.strip()
+        if remote:
+            local = remote.check_source(src)
+            rid = repo_id_for(str(local))
+            if store.has_repo(rid):
+                return {"status": "done", "cached": True, "result": {"repo_id": rid}}
+            return add_repo(AddRepoIn(source=str(local)))
         if is_git_url(src):
             local = Path(clone_dir) / clone_name(normalize_git_url(src))
         else:
@@ -295,12 +346,13 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         if chain:
             parent_rec = store.get_level(rid, path.rpartition("/")[0])
             parent = load_level(parent_rec["result"])
-        cfg = body.provider.config()
+        cfg = provider_cfg(body.provider)
 
         def work(emit):
             provider = provider_factory(cfg)
             level = generate_level(provider, store.index(rid), chain, emit, parent=parent)
-            meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model}
+            meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
+                    "revision": store.index(rid).get("revision")}     # what code it describes (D-030)
             if chain:
                 # The parent's neighbours of the dived part, for the UI's "outside" cards (D-014).
                 nb = neighbours(chain[-1], parent)
@@ -315,7 +367,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         return job.to_dict()
 
     def effective_caps(cfg: ProviderConfig, requested: dict) -> dict:
-        """What the user asked for, limited to what this provider supports (D-026)."""
+        """What the user asked for, limited to what this provider supports (D-026) and, on a
+        remote backend, to the connection's ceiling (never shell; D-030)."""
+        if remote:
+            requested = {k: v for k, v in caps(requested).items() if k in remote.caps}
         if cfg.kind == "plugin":
             info = next((p for p in discover(plugin_dirs) if p.id == cfg.plugin), None)
             supported = set(info.capabilities) if info else set()
@@ -349,7 +404,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 view_chain = []                       # stale view (e.g. regenerated diagram): ignore
             rec = store.get_level(rid, body.view) if view_chain else None
             view_level = load_level(rec["result"]) if rec else None
-        cfg = body.provider.config()
+        cfg = provider_cfg(body.provider)
         agent_caps = effective_caps(cfg, body.capabilities)
         user_msg = {"role": "user", "content": body.message.strip()}
         if not chain and body.view:
@@ -440,7 +495,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         """Ask the LLM where to start reading in a part / the repo (D-029); result in /code."""
         need_repo(rid)
         chain = resolve_chain(rid, body.path)
-        cfg = body.provider.config()
+        cfg = provider_cfg(body.provider)
 
         def work(emit):
             index = store.index(rid)
@@ -513,8 +568,12 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     def job(jid: str):
         j = jobs.get(jid)
         if not j:
-            raise HTTPException(404, "unknown job")
+            raise HTTPException(404, "unknown job")       # e.g. the backend restarted (jobs are in memory)
         return j.to_dict()
+
+    @app.post("/api/jobs/{jid}/cancel")
+    def cancel_job(jid: str):
+        return {"ok": jobs.cancel(jid)}
 
     # ---- static UI
     if WEB_DIR.is_dir():

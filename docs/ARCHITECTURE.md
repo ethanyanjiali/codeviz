@@ -1,6 +1,6 @@
 # Architecture
 
-_Last updated: 2026-12-08 (v0.5: custom data location / iCloud D-018). Update this file whenever a
+_Last updated: 2026-12-09 (v0.8 in progress: remote dev boxes D-030). Update this file whenever a
 module boundary, interface or data contract changes, and add an entry to `DECISIONS.md` explaining why._
 
 ## Product shape (D-011)
@@ -40,7 +40,7 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | Module | Responsibility | Interface (what callers rely on) | Replace / extend by |
 |---|---|---|---|
 | `codeviz/sources.py` | Turn user input into a local dir | `resolve_source(source, clone_dir, emit, update) -> Path` | Add other VCS/archives here |
-| `codeviz/indexer/` | Static index of a repo | `analyze_repo(path, include_tests, include, languages) -> dict` | New language: a module with `parse()`/`resolve()` like `regex_langs.py`, dispatched from `core.py` |
+| `codeviz/indexer/` | Static index of a repo (records the VCS `revision`; scans run inside a `Budget` of entries + seconds with progress/cancel, D-030) | `analyze_repo(path, include_tests, include, languages, budget) -> dict`; `fs.vcs_revision(path)` | New language: a module with `parse()`/`resolve()` like `regex_langs.py`, dispatched from `core.py` |
 | `indexer/model.py` | Index data model | `ModuleInfo/ClassInfo/FuncInfo` → JSON contract | Add fields with defaults only |
 | `indexer/python_lang.py` | Precise Python parsing (`ast`) | `parse`, `resolve`, `package_roots`, `approx_loc` | — |
 | `indexer/regex_langs.py` | Heuristic JS/TS, Go, Rust, Java/Kotlin, C/C++/CUDA | `parse(file, repo, lang, text)`, `resolve(repo, modules, raw)` | Swap a language for tree-sitter behind the same signature |
@@ -55,11 +55,13 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `explain/repo_tools.py` | Read-only, path-confined repo access for API providers | `TOOL_SPECS`, `RepoTools(index).run(name, args)` | Add tools here; keep them read-only |
 | `codeviz/settings.py` | Local app settings: data folder location | `AppSettings(home).data_dir / set_data_dir()`, `icloud_suggestion()`, `describe_folder(path)` | — |
 | `codeviz/store.py` | Persistence (data folder may be in iCloud; evicted files are downloaded on read) | `save_repo/index/meta/list_repos`, `get_level/save_level`, `get_chat/save_chat/delete_chat` (all keyed by path), `relocate(new_root, mode)`, `delete_repo` | Swap for SQLite etc. behind the same methods |
-| `codeviz/jobs.py` | Background execution | `JobManager.submit(kind, title, fn(emit)) -> Job` | — |
-| `codeviz/server.py` | HTTP wiring only | `create_app(store, jobs, clone_dir, provider_factory, plugin_dirs, settings)` (wraps the factory to resolve `kind="plugin"`) | Keep logic out of routes |
+| `codeviz/jobs.py` | Background execution (in memory: jobs die with the process; results are saved by the work itself) | `JobManager.submit(kind, title, fn(emit)) -> Job`, `cancel(id)` (cooperative: the next `emit` raises) | — |
+| `codeviz/remote.py` | Remote mode policy (D-030): token gate, source roots, approved providers, chat-capability ceiling | `RemoteConfig(token_file, roots, allow_providers, caps)`, `TokenGate`, `check_source`, `check_provider`, `PROTOCOL`, `FEATURES` | New remote feature: add a `FEATURES` flag the app can check |
+| `codeviz/server.py` | HTTP wiring only | `create_app(store, jobs, clone_dir, provider_factory, plugin_dirs, settings, remote=None)` (wraps the factory to resolve `kind="plugin"`; `remote` turns on D-030 checks) | Keep logic out of routes |
 | `web/` | UI (plain JS; CDN: dagre for layout, marked + DOMPurify for chat markdown) | JSON API below; deep links `#repo=…`/`#open=…`/`#settings=…` | — |
 | `codeviz/codebrowse.py` | Read-only code browsing for the UI: file tree with part ownership, file read, text search, definitions | `file_owners`, `file_tree`, `read_file`, `search`, `definitions` (repo-confined) | — |
 | `codeviz/errors.py` | `UserError(title, hint, detail, kind)` → job `error_info` → UI error card | raise it for expected failures | — |
+| `desktop/remote.js` | Remote connections over system `ssh` (D-030): probe, package bundle (built on the Mac from uv.lock), checksum-verified install, token via stdin, backend reuse/restart, loopback tunnel, protocol check, reconnect | `Connection(conn, io).connect()/reconnect()/close()`, `buildBundle`, `validateConnection`; tests in `desktop/test/remote.test.js` | — |
 | `desktop/updater.js` | In-app updates: GitHub latest release, asset pick, sha256-verified download, bundle swap script | `checkLatest`, `download`, `installScript`, `selfUpdateBlocker`; tests in `desktop/test/` | — |
 | `desktop/` | Electron shell: spawns the backend via `uv` (bundled in release builds, D-022), native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bump `UV_VERSION` in scripts/release.js to update the bundled uv |
 
@@ -76,6 +78,9 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `GET /api/plugins` | `{dirs, plugins: [{id, label, type, path, models, note, error}]}` |
 | `DELETE /api/repos/{id}` | Forget a codebase (index, levels, chats); never touches the source |
 | `GET /api/repos/{id}/code?path=` | Code tab data for a part, or the whole repo with `path=""`: `start` (AI-picked places with reasons; `start_source` diagram/guide), `groups` (parts one level down with taglines + key items), plus entry points, central files, symbols (D-029) |
+| `GET /api/health` | Open (no token): `{ok, app, api, mode, protocol {name, version}, features, boot_id}` |
+| `GET /api/connection` | `{mode: "local"}` or `{mode: "remote", host, roots, providers, caps, browse_only}` (D-030) |
+| `POST /api/jobs/{id}/cancel` | Cooperative cancel; the job ends with status `cancelled` |
 | `POST /api/repos/{id}/guide` | `{provider, path}` → job: AI picks where to start reading (`CodeGuide`), verified and stored in `guides/<path>.json` (D-029) |
 | `GET /api/repos/{id}/tree?level=` | Every file, tagged with the part (of diagram level `level`) that owns it; `parts` legend; `repo` path |
 | `GET /api/repos/{id}/file?path=` | File text (+ symbols from the index); refuses paths outside the repo |
