@@ -31,9 +31,10 @@ class FakeProvider(Provider):
         self.last_model = "fake-model"
         return schema.model_validate(self.responses[schema.__name__])
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         self.calls.append({"op": "chat", "system": system, "history": list(history),
-                           "tools": [t["name"] for t in tools], "workdir": workdir})
+                           "tools": [t["name"] for t in tools], "workdir": workdir,
+                           "capabilities": capabilities})
         for name, args in self.tool_script:
             emit(f"fake: {name}")
             self.tool_outputs.append(run_tool(name, args))

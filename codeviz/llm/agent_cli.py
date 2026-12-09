@@ -28,7 +28,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from .providers import Provider, ProviderConfig, ProviderError, _extract_json, inline_schema
+from .providers import Provider, ProviderConfig, ProviderError, _extract_json, caps, inline_schema
 
 TIMEOUT_S = 45 * 60
 
@@ -63,7 +63,8 @@ class AgentCLIProvider(Provider):
     # ------------------------------------------------------------ subclass hooks
 
     def command(self, prompt: str, system: str, schema: dict | None, workdir: str | None,
-                cwd: str) -> Invocation:
+                cwd: str, c: dict | None = None) -> Invocation:
+        """c = normalised capabilities ({"web","mcp","shell"}); all off for diagram generation."""
         raise NotImplementedError
 
     def parse(self, lines, workdir: str | None, emit) -> CLIResult:
@@ -102,13 +103,16 @@ class AgentCLIProvider(Provider):
             except (ValueError, json.JSONDecodeError) as e2:
                 raise ProviderError(f"{self.NAME} did not return valid JSON: {e2}") from e2
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         if not workdir:
             raise ProviderError(f"{self.NAME} provider needs the repository directory (workdir).")
-        note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use your built-in "
-                f"read-only file tools (read, search, list) on it; do not modify anything. Refer to "
-                f"files by paths RELATIVE to the repository root.")
-        res = self._exec(transcript(history), system + note, None, workdir, emit)
+        c = caps(capabilities)
+        extras = [x for x, on in (("search the web", c["web"]), ("use your MCP tools (e.g. internal docs)", c["mcp"]),
+                                  ("run shell commands (cd into the repository first)", c["shell"])) if on]
+        note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use your built-in file "
+                f"tools (read, search, list) on it" + (f"; you may also {', '.join(extras)}" if extras else
+                "; do not modify anything") + ". Refer to files by paths RELATIVE to the repository root.")
+        res = self._exec(transcript(history), system + note, None, workdir, emit, c)
         return res.text.strip()
 
     # ------------------------------------------------------------ shared machinery
@@ -123,10 +127,11 @@ class AgentCLIProvider(Provider):
         except Exception as e:
             raise ProviderError(f"{self.NAME} output did not match {schema.__name__}: {e}") from e
 
-    def _exec(self, prompt: str, system: str, schema: dict | None, workdir: str | None, emit) -> CLIResult:
+    def _exec(self, prompt: str, system: str, schema: dict | None, workdir: str | None, emit,
+              c: dict | None = None) -> CLIResult:
         self._require()
         with tempfile.TemporaryDirectory(prefix=f"codeviz-{self.BINARY}-") as cwd:
-            inv = self.command(prompt, system, schema, workdir, cwd)
+            inv = self.command(prompt, system, schema, workdir, cwd, caps(c))
             for name, content in inv.files.items():
                 Path(cwd, name).write_text(content)
             proc = subprocess.Popen(inv.argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -201,9 +206,14 @@ class CodexProvider(AgentCLIProvider):
     Billed to the ChatGPT plan (or API key) Codex is logged in with."""
     NAME, BINARY = "Codex", "codex"
 
-    def command(self, prompt, system, schema, workdir, cwd):
+    def command(self, prompt, system, schema, workdir, cwd, c=None):
+        c = caps(c)
         argv = [self.binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-                "-s", "read-only", "-C", cwd, *self._model_flag("-m")]
+                "-s", "danger-full-access" if c["shell"] else "read-only", "-C", cwd, *self._model_flag("-m")]
+        if c["web"]:
+            argv.append("--search")
+        if not c["mcp"]:
+            argv += ["-c", "mcp_servers={}"]      # don't start the user's MCP servers
         if self.cfg.effort:
             argv += ["-c", f"model_reasoning_effort={self.cfg.effort}"]
         files = {}
@@ -262,9 +272,13 @@ class AntigravityProvider(AgentCLIProvider):
         except (OSError, subprocess.SubprocessError):
             return self.MODELS
 
-    def command(self, prompt, system, schema, workdir, cwd):
+    def command(self, prompt, system, schema, workdir, cwd, c=None):
+        c = caps(c)
+        # Without shell: plan mode + sandbox, and headless mode auto-denies anything needing permission.
+        # With shell: let every tool run. Web and MCP follow Antigravity's own setup either way.
         argv = [self.binary, f"-p={_with_system(system, prompt)}", "--output-format", "stream-json",
-                "--mode", "plan", "--sandbox", "--disable-slash-commands", *self._model_flag("--model")]
+                "--disable-slash-commands", *self._model_flag("--model")]
+        argv += ["--dangerously-skip-permissions"] if c["shell"] else ["--mode", "plan", "--sandbox"]
         if self.cfg.effort:
             argv += ["--effort", self.cfg.effort]
         if schema:
@@ -317,13 +331,17 @@ class GrokProvider(AgentCLIProvider):
         except (OSError, subprocess.SubprocessError):
             return self.MODELS
 
-    def command(self, prompt, system, schema, workdir, cwd):
+    def command(self, prompt, system, schema, workdir, cwd, c=None):
+        c = caps(c)
         argv = [self.binary, "--prompt-file", str(Path(cwd, "prompt.md")),
                 "--rules", system, "--output-format", "stream-json",
-                "--permission-mode", "dontAsk", "--no-memory", "--no-subagents",
-                "--disable-web-search", "--no-plan", *self._model_flag("-m")]
-        # Always pin the read-only tool set: an empty --tools list does not mean "no tools".
-        argv += ["--tools", self.TOOLS]
+                "--permission-mode", "bypassPermissions" if (c["shell"] or c["mcp"]) else "dontAsk",
+                "--no-memory", "--no-subagents", "--no-plan", *self._model_flag("-m")]
+        if not c["web"]:
+            argv.append("--disable-web-search")
+        # Always pin the tool set: an empty --tools list does not mean "no tools".
+        tools = self.TOOLS + (",web_search,web_fetch" if c["web"] else "") + (",bash" if c["shell"] else "")
+        argv += ["--tools", tools]
         if workdir:
             argv += ["--add-dir", workdir]
         if self.cfg.effort:

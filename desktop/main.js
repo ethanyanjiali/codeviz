@@ -13,7 +13,9 @@ const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain } = require("ele
 const { spawn, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
+const os = require("node:os");
 const path = require("node:path");
+const updater = require("./updater");
 
 // Where the Python backend comes from (D-020), in order:
 //   1. $CODEVIZ_PROJECT
@@ -241,6 +243,47 @@ if (!app.requestSingleInstanceLock()) {
       properties: ["openDirectory", "createDirectory"],
     });
     return r.canceled ? null : r.filePaths[0];
+  });
+
+  // ---- updates (D-023): the page asks, main fetches + verifies + installs. The page never
+  // supplies a URL: main re-checks GitHub itself before downloading.
+  const updateInfo = () => {
+    const appPath = updater.appBundlePath(process.execPath);
+    return { version: app.getVersion(), arch: process.arch, usingBundle: USING_BUNDLE, releasesUrl: updater.RELEASES_URL,
+      blocker: updater.selfUpdateBlocker({ usingBundle: USING_BUNDLE && app.isPackaged, appPath }) };
+  };
+  ipcMain.handle("codeviz:update-info", () => updateInfo());
+  ipcMain.handle("codeviz:update-check", async () => {
+    const r = await updater.checkLatest({ current: app.getVersion(), arch: process.arch });
+    dlog(`update check: current=${r.current} latest=${r.latest} newer=${r.newer}`);
+    return { ...r, ...updateInfo() };
+  });
+  ipcMain.handle("codeviz:update-install", async (e, mode) => {
+    const r = await updater.checkLatest({ current: app.getVersion(), arch: process.arch });
+    if (!r.newer || !r.asset) throw new Error("No newer release for this Mac");
+    const progress = (got, total) => e.sender.send("codeviz:update-progress", { got, total });
+    const info = updateInfo();
+    if (mode === "download" || info.blocker) {
+      // Can't (or shouldn't) replace this copy: save the zip to Downloads and show it.
+      const dest = path.join(app.getPath("downloads"), r.asset.name);
+      await updater.download(r.asset, dest, { onProgress: progress });
+      shell.showItemInFolder(dest);
+      dlog(`update downloaded to ${dest}`);
+      return { done: "downloaded", path: dest };
+    }
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "codeviz-update-"));
+    const zip = await updater.download(r.asset, path.join(work, r.asset.name), { onProgress: progress });
+    const unpacked = path.join(work, "unpacked");
+    execFileSync("ditto", ["-x", "-k", zip, unpacked]);
+    const newApp = path.join(unpacked, "Codeviz.app");
+    if (!fs.existsSync(path.join(newApp, "Contents", "MacOS"))) throw new Error("Downloaded archive has no Codeviz.app");
+    const script = path.join(work, "install.sh");
+    fs.writeFileSync(script, updater.installScript({ pid: process.pid, appPath: updater.appBundlePath(process.execPath),
+      newAppPath: newApp, logPath: path.join(DATA_DIR, "desktop.log") }), { mode: 0o755 });
+    dlog(`update ${r.latest}: installing via ${script}`);
+    spawn("/bin/sh", [script], { detached: true, stdio: "ignore" }).unref();
+    setTimeout(() => { app.isQuitting = true; app.quit(); }, 300);
+    return { done: "installing", version: r.latest };
   });
 
   app.whenReady().then(async () => {

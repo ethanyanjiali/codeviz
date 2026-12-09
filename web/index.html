@@ -10,9 +10,10 @@
   document.documentElement.dataset.theme = localStorage.getItem("codeviz.theme")
     || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 </script>
-<script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
-<script src="https://unpkg.com/marked@12.0.2/marked.min.js"></script>
-<script src="https://unpkg.com/dompurify@3.1.6/dist/purify.min.js"></script>
+<script src="/static/vendor/dagre.min.js"></script>
+<script src="/static/vendor/marked.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<script src="/static/vendor/highlight.min.js"></script>
 </head>
 <body>
 <!-- Diagram canvas (full screen) -->
@@ -40,8 +41,13 @@
     <nav id="crumbs" class="crumbs" aria-label="Diagram level"></nav>
   </div>
   <div class="cluster glass">
+    <button id="askBtn" class="pill" title="Ask about the whole codebase"><i class="ic" data-ic="chat"></i><span>Ask</span></button>
+    <div id="modeSeg" class="seg mode-seg" role="tablist" aria-label="View">
+      <span class="seg-ind"></span>
+      <button role="tab" data-mode="diagram" class="on">Diagram</button><button role="tab" data-mode="code">Code</button>
+    </div>
     <button id="themeBtn" class="pill theme-btn" title="Toggle light / dark"><i class="ic" data-ic="moon"></i></button>
-    <button id="settingsBtn" class="pill theme-btn" title="Settings"><i class="ic" data-ic="gear"></i></button>
+    <button id="settingsBtn" class="pill theme-btn" title="Settings"><i class="ic" data-ic="gear"></i><span id="updDot" class="upd-dot hidden"></span></button>
     <button id="modelBtn" class="pill" aria-haspopup="true">
       <span class="dot live"></span><span id="modelName">Claude</span><i class="ic" data-ic="chevron"></i>
     </button>
@@ -99,6 +105,7 @@
       <a data-sec="plugins">Plugins</a>
       <a data-sec="storage">Storage</a>
       <a data-sec="appearance">Appearance</a>
+      <a data-sec="updates">Updates<span id="updNavDot" class="upd-dot hidden"></span></a>
     </nav>
     <div class="settings-body">
       <button id="settingsClose" class="icon-btn settings-close" title="Close"><i class="ic" data-ic="x"></i></button>
@@ -121,6 +128,15 @@
           <label class="field"><span>Effort</span><select id="pvEffort"><option value="">default</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
         </div>
         <p id="pvNote" class="note"></p>
+
+        <h3 class="sub-h">Chat agent</h3>
+        <p class="lead-note">What the agent may use when you chat. Diagrams are always generated read-only.</p>
+        <div class="caps">
+          <label class="cap"><input type="checkbox" data-cap="web"><span><b>Web</b><small>Search and read the public web: docs, papers, issues.</small></span></label>
+          <label class="cap"><input type="checkbox" data-cap="mcp"><span><b>MCP servers</b><small>The tools you've set up in the provider's own CLI, e.g. internal docs or wikis.</small></span></label>
+          <label class="cap"><input type="checkbox" data-cap="shell"><span><b>Shell</b><small>Run any command, including building or running the repo's code.</small></span></label>
+        </div>
+        <p id="capNote" class="note"></p>
       </section>
 
       <section data-sec="plugins" class="hidden">
@@ -163,6 +179,28 @@
           needed. To keep everything local, right-click the folder in Finder → <b>Keep Downloaded</b>.</p>
       </section>
 
+      <section data-sec="updates" class="hidden">
+        <h2>Updates</h2>
+        <p class="lead-note">New versions are published on <a id="updReleases" href="#" target="_blank" rel="noopener">GitHub Releases</a>.
+          Downloads are checked against the checksum GitHub publishes before anything is installed.</p>
+        <div class="store-card">
+          <div class="upd-row"><div><div class="cmd-label">Installed</div><div id="updCurrent" class="cb-name">—</div></div>
+            <button id="updCheck" class="btn sm">Check for updates</button></div>
+          <div id="updStatus" class="note"></div>
+        </div>
+        <div id="updAvail" class="store-card confirm hidden">
+          <div class="upd-row"><div class="cb-name" id="updTitle"></div><a id="updPage" class="btn sm ghost" target="_blank" rel="noopener">Release page</a></div>
+          <div id="updNotes" class="upd-notes md"></div>
+          <div class="store-actions">
+            <button id="updInstall" class="btn primary sm">Download &amp; install</button>
+            <button id="updDownload" class="btn sm">Just download</button>
+          </div>
+          <div id="updProg" class="upd-prog hidden"><div></div></div>
+          <div id="updBlocker" class="note hidden"></div>
+        </div>
+        <label class="check-row"><input type="checkbox" id="updAuto"> Check for updates when Codeviz starts</label>
+      </section>
+
       <section data-sec="appearance" class="hidden">
         <h2>Appearance</h2>
         <div class="seg theme-seg" role="radiogroup">
@@ -187,11 +225,16 @@
     <div class="seg" role="tablist">
       <span class="seg-ind"></span>
       <button role="tab" data-view="explain" class="on">Explain</button>
+      <button role="tab" data-view="code">Code</button>
       <button role="tab" data-view="chat">Chat</button>
     </div>
-    <button id="pDive" class="btn ghost sm"><i class="ic" data-ic="dive"></i>Dive in</button>
+    <div class="panel-actions">
+      <button id="pOpenCode" class="icon-btn" title="Open this part's code"><i class="ic" data-ic="code"></i></button>
+      <button id="pDive" class="btn ghost sm"><i class="ic" data-ic="dive"></i>Dive in</button>
+    </div>
   </div>
   <div id="vExplain" class="pview"></div>
+  <div id="vCode" class="pview hidden"></div>
   <div id="vChat" class="pview chat hidden">
     <div class="ctx"><span id="ctxText"></span><button id="chatReset" class="icon-btn sm" title="New conversation"><i class="ic" data-ic="reset"></i></button></div>
     <div id="msgs" class="msgs"></div>
@@ -201,6 +244,33 @@
     </form>
   </div>
 </aside>
+
+<!-- Code browser (PLAN-0.7 §5-6) -->
+<section id="codeView" class="codeview hidden" aria-label="Code browser">
+  <aside class="cv-side glass">
+    <div class="cv-search">
+      <div class="seg cv-mode" role="tablist"><span class="seg-ind"></span>
+        <button data-smode="files" class="on">Files</button><button data-smode="text">Text</button></div>
+      <input id="cvQuery" placeholder="Filter files…" spellcheck="false" autocomplete="off">
+    </div>
+    <div id="cvLegend" class="cv-legend"></div>
+    <div id="cvTree" class="cv-tree"></div>
+  </aside>
+  <div class="cv-main glass">
+    <div class="cv-head">
+      <div class="cv-where"><div id="cvPath" class="cv-path"><span class="muted">Pick a file</span></div>
+        <div class="cv-sub"><span id="cvOwner" class="cv-owner"></span><span id="cvRange" class="cv-range"></span></div></div>
+      <div class="cv-actions">
+        <select id="cvSymbols" class="cv-symbols hidden" title="Jump to symbol"></select>
+        <a id="cvVscode" class="btn sm ghost hidden" title="Open in VS Code">VS Code</a>
+        <a id="cvCursor" class="btn sm ghost hidden" title="Open in Cursor">Cursor</a>
+        <button id="cvClose" class="icon-btn" title="Back to the diagram (Esc)"><i class="ic" data-ic="x"></i></button>
+      </div>
+    </div>
+    <div id="cvBody" class="cv-body"><div class="cv-empty">Select a file on the left. Tip: ⌘-click a name in the code to jump to its definition.</div></div>
+  </div>
+  <div id="cvDefs" class="cv-defs glass hidden"></div>
+</section>
 
 <script src="/static/app.js"></script>
 </body>

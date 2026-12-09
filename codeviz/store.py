@@ -136,6 +136,16 @@ class Store:
         self._write(self._dir(repo_id) / "levels" / f"{path_key(path)}.json", rec)
         return rec
 
+    # ---- code guides (D-029): AI-picked "start reading here" lists for older levels / the repo
+    def get_guide(self, repo_id: str, path: str) -> dict | None:
+        return self._read(self._dir(repo_id) / "guides" / f"{path_key(path)}.json")
+
+    def save_guide(self, repo_id: str, path: str, meta: dict, guide: dict, refs: dict) -> dict:
+        rec = {"meta": {**meta, "path": path.strip("/"), "created_at": time.time()},
+               "result": guide, "code_refs": refs}
+        self._write(self._dir(repo_id) / "guides" / f"{path_key(path)}.json", rec)
+        return rec
+
     # ---- conversations
     def get_chat(self, repo_id: str, path: str) -> dict:
         return (self._read(self._dir(repo_id) / "chats" / f"{path_key(path)}.json")

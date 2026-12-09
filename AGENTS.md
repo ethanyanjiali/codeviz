@@ -13,6 +13,8 @@ behind every major choice are in `docs/DECISIONS.md`; the module map and contrac
    Keep vendor code inside `codeviz/llm/`, language parsing inside `codeviz/indexer/`,
    HTTP wiring inside `server.py`. New collaborators are injected, not imported globally.
    Every interface change comes with tests (use `FakeProvider` and the fixture repo).
+   Backward compatible by default (D-027): data saved by older versions must still load; new fields
+   get defaults or are computed; add a test with data in the old shape.
 2. **Living documentation.** Every major change (new module, changed interface or JSON
    contract, new dependency, product-direction change) updates, in the same change:
    - `docs/DECISIONS.md`: new dated entry (decision / why / implies),
@@ -59,7 +61,7 @@ codeviz/
   store.py jobs.py    persistence, background jobs
   server.py           FastAPI routes (create_app)
 web/                  index.html, app.js, style.css (no build step)
-desktop/              Electron shell (main.js, preload.js, splash.html, scripts/, build/icon.png)
+desktop/              Electron shell (main.js, preload.js, updater.js, splash.html, scripts/, test/, build/icon.png)
 tests/                pytest; conftest has the fixture repo + canned outputs
 docs/                 ARCHITECTURE.md, DECISIONS.md, INTEGRATION.md
 repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored)
@@ -68,13 +70,33 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 ## Status
 _Update this section at the end of every work session._
 
+**2026-12-09 — v0.7 features implemented, unreleased (next release: 0.7.0).** docs/PLAN-0.7.md, D-025..D-027.
+- Repo-wide chat (Ask) that follows the current view; Code tab; code browser + Diagram | Code toggle;
+  chat agent capabilities (web / MCP / shell) per provider; plugin protocol 1.1; vendored front-end libs.
+- Backward compatibility is now a standing rule (D-027): old levels/indexes/chats/plugins keep working.
+- 69 Python tests + 7 node tests. Verified live: Code tab + browser on SGLang's existing (pre-0.7)
+  diagram; repo chat with view context and WebSearch/WebFetch on the Claude subscription.
+- Not yet live-tested: Codex/Grok/Antigravity with capabilities on; the desktop app build.
+- Follow-up (D-028): Explain → code links, highlighted ranges, Ask shows the view, Where it lives,
+  group-by-component tree, Not in diagram filter, file → owner chain + Show in diagram. 72 tests.
+- Follow-up (D-029): level generation records code locators (interfaces + key_code), verified into
+  meta.code_refs; Code tab redesigned around described items (Start reading here / Inside <part> /
+  collapsed Files) with an on-demand AI code guide for older levels and the repo. 78 tests. Verified
+  live: guide on SGLang Scheduler (Claude subscription, 12 s, 8/8 picks resolved). A freshly
+  generated level with key_code hasn't been live-tested yet.
+
+**2026-12-09 — in-app updates (D-023) + clone error cards (D-024), unreleased (ships with 0.7.0).**
+- Settings → Updates; verified a real self-update (local 0.5.9 build → GitHub v0.6.0).
+- Clone failures show cause + fix + raw output; git never prompts. 56 Python tests + 7 node tests.
+- Fixed while testing: a local `upd` helper in the init code shadowed the update state.
+
 **2026-12-09 — v0.6.0 published: local agent CLIs as providers (D-021), bundled uv (D-022).**
 - New presets: ChatGPT plan (Codex CLI), Google account (Antigravity CLI), Grok (Grok Build CLI),
   via `codeviz/llm/agent_cli.py`. Each verified live on a tiny repo (structured Level + chat);
   a full SGLang dive with them is still untested. 43 offline tests pass.
 - Release builds now bundle uv (D-022): v0.5.0 quit on Macs without uv. v0.6.0 zip built and
   verified in a clean environment (no uv, no Python, empty data folder). Published as v0.6.0.
-- Versioning: future releases are patch bumps (0.6.1, 0.6.2, …) unless the user says otherwise.
+- Versioning: patch bumps by default (0.6.1, …); a minor bump when new features are big enough.
 
 **2026-12-09 — v0.5.0 published (D-019, D-020).**
 - Plugins: "Download agent guide" / "Copy prompt for an agent". Appearance buttons fixed.

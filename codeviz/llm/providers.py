@@ -59,37 +59,37 @@ class ProviderConfig:
 
 
 PRESETS = [
-    {"id": "claude_code", "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
+    {"id": "claude_code", "capabilities": ["web", "mcp", "shell"], "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
-     "note": "Runs `claude -p` with read-only tools; billed to whatever Claude Code is logged in with "
-             "(run /login with your Claude Pro/Max account). Counts toward your plan's usage limits."},
-    {"id": "codex_cli", "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
+     "note": "Runs `claude -p` (diagrams read-only; chat uses the Chat agent tools below). Billed to whatever "
+             "Claude Code is logged in with (/login with your Claude Pro/Max account); counts toward your plan's limits."},
+    {"id": "codex_cli", "capabilities": ["web", "mcp", "shell"], "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
-     "note": "Runs `codex exec` in a read-only sandbox; billed to whatever Codex is logged in with "
-             "(`codex login`). Counts toward your ChatGPT plan's limits."},
-    {"id": "antigravity_cli", "label": "Google account (via Antigravity CLI)", "kind": "antigravity_cli", "cli": True,
+     "note": "Runs `codex exec` (read-only sandbox, unless Shell is on for chat). Billed to whatever Codex is "
+             "logged in with (`codex login`); counts toward your ChatGPT plan's limits."},
+    {"id": "antigravity_cli", "capabilities": ["web", "mcp", "shell"], "label": "Google account (via Antigravity CLI)", "kind": "antigravity_cli", "cli": True,
      "short": "Antigravity", "base_url": None, "api_key_env": None, "model": "default", "effort": "",
      "key_optional": True,
-     "note": "Runs `agy -p` in plan mode; tools that need permission (shell, edits) are denied. "
-             "Billed to the account Antigravity is signed in with."},
-    {"id": "grok_cli", "label": "Grok (via Grok Build CLI)", "kind": "grok_cli", "cli": True, "short": "Grok",
+     "note": "Runs `agy -p` in plan mode (tools needing permission are denied unless Shell is on for chat). "
+             "Web and MCP follow Antigravity's own settings. Billed to the account it is signed in with."},
+    {"id": "grok_cli", "capabilities": ["web", "mcp", "shell"], "label": "Grok (via Grok Build CLI)", "kind": "grok_cli", "cli": True, "short": "Grok",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
-     "note": "Runs `grok -p` with read-only tools (read_file, grep, glob). Billed to the account "
-             "`grok whoami` shows."},
-    {"id": "anthropic", "label": "Anthropic (Claude)", "kind": "anthropic",
+     "note": "Runs Grok headless (read_file, grep, glob; plus web/bash when enabled for chat). Billed to the "
+             "account `grok whoami` shows."},
+    {"id": "anthropic", "capabilities": ["web", "shell"], "label": "Anthropic (Claude)", "kind": "anthropic",
      "base_url": None, "api_key_env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5",
      "effort": "high", "key_optional": True,
      "note": "Claude API (Console billing). Uses ANTHROPIC_API_KEY or an `ant auth login` profile."},
-    {"id": "openai", "label": "OpenAI", "kind": "openai_compat",
+    {"id": "openai", "capabilities": ["shell"], "label": "OpenAI", "kind": "openai_compat",
      "base_url": None, "api_key_env": "OPENAI_API_KEY", "model": ""},
-    {"id": "gemini", "label": "Google Gemini (OpenAI-compatible endpoint)", "kind": "openai_compat",
+    {"id": "gemini", "capabilities": ["shell"], "label": "Google Gemini (OpenAI-compatible endpoint)", "kind": "openai_compat",
      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
      "api_key_env": "GEMINI_API_KEY", "model": ""},
-    {"id": "openrouter", "label": "OpenRouter", "kind": "openai_compat",
+    {"id": "openrouter", "capabilities": ["shell"], "label": "OpenRouter", "kind": "openai_compat",
      "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY", "model": ""},
-    {"id": "ollama", "label": "Ollama (local)", "kind": "openai_compat",
+    {"id": "ollama", "capabilities": ["shell"], "label": "Ollama (local)", "kind": "openai_compat",
      "base_url": "http://localhost:11434/v1", "api_key_env": None, "model": "", "key_optional": True},
-    {"id": "local", "label": "Self-hosted OpenAI-compatible (vLLM / SGLang / LM Studio)",
+    {"id": "local", "capabilities": ["shell"], "label": "Self-hosted OpenAI-compatible (vLLM / SGLang / LM Studio)",
      "kind": "openai_compat", "base_url": "http://localhost:8000/v1", "api_key_env": None,
      "model": "", "key_optional": True},
 ]
@@ -107,6 +107,16 @@ def make_provider(cfg: ProviderConfig) -> "Provider":
     if cfg.kind in CLI_PROVIDERS:
         return CLI_PROVIDERS[cfg.kind](cfg)
     raise ValueError(f"Unknown provider kind: {cfg.kind}")
+
+
+# ---------------------------------------------------------------- chat agent capabilities (D-026)
+
+CAPABILITIES = ("web", "mcp", "shell")
+
+
+def caps(c: dict | None) -> dict:
+    """Normalise a capabilities request: {"web", "mcp", "shell"} -> bools (missing = off)."""
+    return {k: bool((c or {}).get(k)) for k in CAPABILITIES}
 
 
 # ---------------------------------------------------------------- schema helpers
@@ -127,7 +137,38 @@ def inline_schema(model: type[BaseModel]) -> dict:
             return [walk(x) for x in node]
         return node
 
-    return walk(schema)
+    def require_all(node):
+        # Strict structured outputs want every property required; fields that only have defaults
+        # for loading old records (D-027) are still always produced by the model.
+        if isinstance(node, dict):
+            if isinstance(node.get("properties"), dict):
+                node["required"] = list(node["properties"])
+                for v in node["properties"].values():
+                    require_all(v)
+            for k, v in node.items():
+                if k != "properties":
+                    require_all(v)
+        elif isinstance(node, list):
+            for x in node:
+                require_all(x)
+        return node
+
+    out = walk(schema)
+    for prop in _walk_props(out):
+        prop.pop("default", None)
+    return require_all(out)
+
+
+def _walk_props(node):
+    """Every property schema in `node` (to strip pydantic's defaults, which strict modes reject)."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "properties" and isinstance(v, dict):
+                yield from v.values()
+            yield from _walk_props(v)
+    elif isinstance(node, list):
+        for x in node:
+            yield from _walk_props(x)
 
 
 def _extract_json(text: str) -> dict:
@@ -164,10 +205,14 @@ class Provider:
         raise NotImplementedError
 
     def chat(self, system: str, history: list[dict], tools: list[dict], run_tool: RunTool,
-             emit: Emit, workdir: str | None = None, max_turns: int = 30) -> str:
+             emit: Emit, workdir: str | None = None, max_turns: int = 30,
+             capabilities: dict | None = None) -> str:
         """history: [{"role": "user"|"assistant", "content": str}], ending with a user message.
-        tools: [{"name","description","parameters"}] read-only tools, executed via run_tool.
-        workdir: repository root, for providers that bring their own file tools (claude_code)."""
+        tools: [{"name","description","parameters"}] tools executed via run_tool (the repo tools,
+            plus run_command when shell is enabled).
+        workdir: repository root, for providers that bring their own file tools (agent CLIs).
+        capabilities: {"web", "mcp", "shell"} the user enabled for this chat (D-026); providers
+            use what they support and ignore the rest. Diagram generation never passes any."""
         raise NotImplementedError
 
 
@@ -232,17 +277,34 @@ class AnthropicProvider(Provider):
         emit(f"{self.cfg.model}: in {resp.usage.input_tokens:,} / out {resp.usage.output_tokens:,} tokens")
         return resp.parsed_output
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+    WEB_TOOLS = [{"type": "web_search_20260318", "name": "web_search"},
+                 {"type": "web_fetch_20260318", "name": "web_fetch"}]
+    MAX_PAUSES = 8
+
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         api_tools = [{"name": t["name"], "description": t["description"],
                       "input_schema": t["parameters"]} for t in tools]
+        if caps(capabilities)["web"]:
+            api_tools += self.WEB_TOOLS              # server tools: run on Anthropic's side
         sys_blocks = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
         messages: list[dict] = [{"role": m["role"], "content": m["content"]} for m in history]
+        container, pauses = None, 0
         for turn in range(1, max_turns + 1):
+            extra = {"container": container} if container else {}
             resp = self._call(self.client.beta.messages.create, **self._common(),
-                              system=sys_blocks, tools=api_tools, messages=messages)
-            self._check(resp)
+                              system=sys_blocks, tools=api_tools, messages=messages, **extra)
             self.last_model = resp.model
+            container = getattr(getattr(resp, "container", None), "id", None) or container
             messages.append({"role": "assistant", "content": resp.content})  # keep thinking blocks
+            for b in resp.content:
+                if b.type == "server_tool_use":
+                    emit(f"[{turn}] {b.name}({_brief(b.input if isinstance(b.input, dict) else {})})")
+            if resp.stop_reason == "pause_turn":     # server tool loop paused: resume, no new user turn
+                pauses += 1
+                if pauses > self.MAX_PAUSES:
+                    raise ProviderError("Web research did not finish (too many pauses).")
+                continue
+            self._check(resp)
             calls = [b for b in resp.content if b.type == "tool_use"]
             if not calls:
                 return "".join(b.text for b in resp.content if b.type == "text").strip()
@@ -334,7 +396,7 @@ class OpenAICompatProvider(Provider):
                     text = resp.choices[0].message.content or ""
         raise ProviderError(f"Could not get valid structured output: {last_err}")
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         api_tools = [{"type": "function", "function": {
             "name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
             for t in tools]

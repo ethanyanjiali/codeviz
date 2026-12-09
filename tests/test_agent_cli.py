@@ -114,7 +114,7 @@ class Scripted(AgentCLIProvider):
         super().__init__(ProviderConfig(kind="stub", model="default", extra={"binary": "/bin/stub"}))
         self.replies, self.prompts, self.native_schema = list(replies), [], native
 
-    def _exec(self, prompt, system, schema, workdir, emit):
+    def _exec(self, prompt, system, schema, workdir, emit, c=None):
         self.prompts.append((prompt, schema, workdir))
         return self.replies.pop(0)
 

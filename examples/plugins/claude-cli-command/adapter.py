@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Example Codeviz command plugin (protocol codeviz-provider/1, see docs/PLUGINS.md).
+"""Example Codeviz command plugin (protocol codeviz-provider/1.1, see docs/PLUGINS.md).
 
 Reads ONE JSON request from stdin, writes ONE JSON response to stdout, and prints progress to
 stderr. This one drives the public `claude` CLI; to wrap an internal agent CLI (e.g. an internal
 Codex or Claude Code build), change CLI and the flags in `structured()` / `chat()` below.
+Chat requests carry `capabilities` ({"web", "mcp", "shell"}): what the user enabled for the chat
+agent, limited to what plugin.json declares. Map each to your CLI's own flags (see chat()).
 Standard library only.
 """
 
@@ -44,9 +46,11 @@ def run(args: list[str], prompt: str) -> dict:
     return result
 
 
-def common(req: dict) -> list[str]:
-    args = ["--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
-            "--permission-mode", "dontAsk", "--system-prompt", req["system"]]
+def common(req: dict, mcp: bool = False, open_perms: bool = False) -> list[str]:
+    args = ["--setting-sources", "", "--no-session-persistence", "--system-prompt", req["system"],
+            "--permission-mode", "bypassPermissions" if open_perms else "dontAsk"]
+    if not mcp:
+        args.append("--strict-mcp-config")             # don't load the user's MCP servers
     if req.get("model") and req["model"] != "default":
         args += ["--model", req["model"]]
     if req.get("effort"):
@@ -66,9 +70,16 @@ def chat(req: dict) -> dict:
     else:
         past = "\n\n".join(f"<{m['role']}>\n{m['content']}\n</{m['role']}>" for m in msgs[:-1])
         prompt = f"<conversation_so_far>\n{past}\n</conversation_so_far>\n\nReply to:\n{msgs[-1]['content']}"
-    tools = ["Read", "Grep", "Glob"]                      # read-only: never let the agent run commands
-    res = run([*common(req), "--tools", ",".join(tools), "--allowedTools", *tools,
-               "--add-dir", req["workdir"]],
+    caps = req.get("capabilities") or {}               # absent in 1.0 requests: read-only
+    tools = ["Read", "Grep", "Glob"]
+    if caps.get("web"):
+        tools += ["WebSearch", "WebFetch"]
+    if caps.get("shell"):
+        tools += ["Bash"]
+    open_perms = bool(caps.get("mcp") or caps.get("shell"))   # MCP tools / Bash run without prompts
+    allow = [] if open_perms else ["--allowedTools", *tools]
+    res = run([*common(req, mcp=bool(caps.get("mcp")), open_perms=open_perms), "--tools", ",".join(tools),
+               *allow, "--add-dir", req["workdir"]],
               prompt + f"\n\n(The repository is at {req['workdir']}; use repo-relative paths.)")
     return {"ok": True, "text": res.get("result", ""), "model": res.get("model")}
 
@@ -76,7 +87,7 @@ def chat(req: dict) -> dict:
 def main() -> None:
     req = json.loads(sys.stdin.read())
     try:
-        if req.get("protocol") != "codeviz-provider/1":
+        if req.get("protocol") not in ("codeviz-provider/1", "codeviz-provider/1.1"):
             raise ValueError(f"unsupported protocol {req.get('protocol')}")
         out = {"structured": structured, "chat": chat}[req["op"]](req)
     except Exception as e:  # report errors in-band so Codeviz can show them

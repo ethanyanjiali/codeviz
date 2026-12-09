@@ -1,16 +1,17 @@
 {
   "name": "codeviz-desktop",
   "productName": "Codeviz",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Desktop shell for codeviz: starts the local backend and shows the UI in a native window.",
   "main": "main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "build": "node scripts/check-load.js && node scripts/write-project-path.js && electron-builder --mac --dir",
+    "build": "node --test \"test/*.test.js\" && node scripts/check-load.js && node scripts/write-project-path.js && electron-builder --mac --dir",
     "install-app": "node scripts/install-app.js",
-    "release": "node scripts/check-load.js && node scripts/release.js",
-    "check": "node scripts/check-load.js"
+    "release": "node --test \"test/*.test.js\" && node scripts/check-load.js && node scripts/release.js",
+    "check": "node scripts/check-load.js",
+    "test": "node --test \"test/*.test.js\""
   },
   "build": {
     "appId": "dev.codeviz.desktop",
@@ -18,6 +19,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "updater.js",
       "splash.html",
       "project.json"
     ],
@@ -93,5 +95,8 @@
   "devDependencies": {
     "electron": "^45.6.2",
     "electron-builder": "^26.18.0"
+  },
+  "codeviz": {
+    "updateRepo": "ethanyanjiali/codeviz"
   }
 }

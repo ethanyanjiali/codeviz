@@ -58,6 +58,9 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `codeviz/jobs.py` | Background execution | `JobManager.submit(kind, title, fn(emit)) -> Job` | — |
 | `codeviz/server.py` | HTTP wiring only | `create_app(store, jobs, clone_dir, provider_factory, plugin_dirs, settings)` (wraps the factory to resolve `kind="plugin"`) | Keep logic out of routes |
 | `web/` | UI (plain JS; CDN: dagre for layout, marked + DOMPurify for chat markdown) | JSON API below; deep links `#repo=…`/`#open=…`/`#settings=…` | — |
+| `codeviz/codebrowse.py` | Read-only code browsing for the UI: file tree with part ownership, file read, text search, definitions | `file_owners`, `file_tree`, `read_file`, `search`, `definitions` (repo-confined) | — |
+| `codeviz/errors.py` | `UserError(title, hint, detail, kind)` → job `error_info` → UI error card | raise it for expected failures | — |
+| `desktop/updater.js` | In-app updates: GitHub latest release, asset pick, sha256-verified download, bundle swap script | `checkLatest`, `download`, `installScript`, `selfUpdateBlocker`; tests in `desktop/test/` | — |
 | `desktop/` | Electron shell: spawns the backend via `uv` (bundled in release builds, D-022), native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bump `UV_VERSION` in scripts/release.js to update the bundled uv |
 
 ## HTTP API
@@ -72,6 +75,11 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `POST /api/settings/data-location` `{path, mode: move\|copy\|use}` | Switch the data folder (409 while jobs run or if move/copy target has data) |
 | `GET /api/plugins` | `{dirs, plugins: [{id, label, type, path, models, note, error}]}` |
 | `DELETE /api/repos/{id}` | Forget a codebase (index, levels, chats); never touches the source |
+| `GET /api/repos/{id}/code?path=` | Code tab data for a part, or the whole repo with `path=""`: `start` (AI-picked places with reasons; `start_source` diagram/guide), `groups` (parts one level down with taglines + key items), plus entry points, central files, symbols (D-029) |
+| `POST /api/repos/{id}/guide` | `{provider, path}` → job: AI picks where to start reading (`CodeGuide`), verified and stored in `guides/<path>.json` (D-029) |
+| `GET /api/repos/{id}/tree?level=` | Every file, tagged with the part (of diagram level `level`) that owns it; `parts` legend; `repo` path |
+| `GET /api/repos/{id}/file?path=` | File text (+ symbols from the index); refuses paths outside the repo |
+| `GET /api/repos/{id}/search?q=` / `definitions?name=` | Text search / where a symbol is defined |
 | `POST /api/models` | List models for a provider config |
 | `GET/POST /api/repos` | List repos / add (job: clone + index) |
 | `GET /api/repos/{id}` | Repo meta + stats |

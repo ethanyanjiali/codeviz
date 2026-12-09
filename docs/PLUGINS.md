@@ -22,10 +22,24 @@ Codeviz asks providers for two things:
 | Operation | Input | Output |
 |---|---|---|
 | `structured` | system prompt, user prompt, JSON Schema | a JSON object matching the schema (used for diagram levels) |
-| `chat` | system prompt, conversation, `workdir` (repo root) | a markdown reply (used for the Chat tab) |
+| `chat` | system prompt, conversation, `workdir` (repo root), `capabilities` (1.1) | a markdown reply (used for the Chat tab) |
 
-For `chat`, the agent must read the code in `workdir` itself — **read-only**. Codeviz never wants
-an agent to edit files or run commands in the analysed repository.
+For `chat`, the agent reads the code in `workdir` itself. By default it is **read-only**. With
+protocol `codeviz-provider/1.1` the request also says which **chat agent capabilities** the user
+enabled in Settings → Model → Chat agent, limited to what your manifest declares:
+
+| Capability | Meaning | Typical CLI mapping |
+|---|---|---|
+| `web` | may search / fetch the public web | enable the CLI's web search & fetch tools |
+| `mcp` | may use the MCP servers configured in the CLI itself (internal docs, wikis, tickets) | stop disabling MCP |
+| `shell` | may run any command (cd into `workdir` first) | allow the CLI's shell tool / full-access sandbox |
+
+Anything not enabled must stay off. Structured requests (diagram generation) never carry
+capabilities and must stay read-only.
+
+**Compatibility:** a manifest with `"protocol": "codeviz-provider/1"` keeps working unchanged: it
+gets 1.0 requests (no `capabilities`) and the UI offers it as read-only. Declare
+`"protocol": "codeviz-provider/1.1"` and `"capabilities": [...]` to opt in.
 
 ## Option 1: command plugin (any language)
 
@@ -42,7 +56,8 @@ plugins/
 {
   "id": "codex-internal",
   "label": "Codex (internal)",
-  "protocol": "codeviz-provider/1",
+  "protocol": "codeviz-provider/1.1",
+  "capabilities": ["web", "mcp", "shell"],
   "command": ["python3", "adapter.py"],
   "models": ["default", "codex-large"],
   "note": "Internal Codex build via adapter.py",
@@ -58,14 +73,15 @@ runs in an empty temporary folder, once per request:
 - **stderr**: free-form progress; every line is shown live in the UI.
 - Exit non-zero or return `{"ok": false, "error": "..."}` to report a failure.
 
-Requests (protocol `codeviz-provider/1`):
+Requests (the `protocol` field echoes the version your manifest declares):
 
 ```json
-{"protocol": "codeviz-provider/1", "op": "structured", "model": "default", "effort": "high",
+{"protocol": "codeviz-provider/1.1", "op": "structured", "model": "default", "effort": "high",
  "system": "...", "user": "...", "schema": { "type": "object", ... }}
 
-{"protocol": "codeviz-provider/1", "op": "chat", "model": "default", "effort": null,
+{"protocol": "codeviz-provider/1.1", "op": "chat", "model": "default", "effort": null,
  "system": "...", "workdir": "/abs/path/to/repo",
+ "capabilities": {"web": true, "mcp": false, "shell": false},
  "messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...]}
 ```
 
@@ -82,7 +98,8 @@ Responses:
 
 **Template:** `examples/plugins/claude-cli-command/` wraps the public `claude` CLI and is verified
 end to end. To wrap an internal agent, copy the folder, change `CLI` and the flags in `adapter.py`
-(keep the agent read-only: no shell/edit tools), and give it a new `id`.
+(it maps each capability to `claude` flags in `chat()`; keep `structured()` tool-free), and give
+it a new `id`.
 
 ## Option 2: Python plugin (in-process)
 
@@ -91,16 +108,20 @@ A `.py` file (or `<folder>/plugin.py`) that runs inside Codeviz:
 ```python
 from codeviz.llm import Provider, ProviderConfig
 
-PLUGIN = {"id": "my-gateway", "label": "My gateway", "models": ["big", "small"], "note": "..."}
+PLUGIN = {"id": "my-gateway", "label": "My gateway", "models": ["big", "small"], "note": "...",
+          "capabilities": ["shell"]}      # optional: chat agent capabilities you support (D-026)
 
 def create(config: ProviderConfig) -> Provider:
     return MyProvider(config)       # any codeviz.llm.Provider subclass
 ```
 
 A `Provider` implements `structured(system, user, schema, emit)` (return `schema.model_validate(...)`)
-and `chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30)` (return the reply
-text). `emit(str)` streams progress. For `chat` you may use Codeviz's own read-only repo tools:
-call `run_tool(name, args)` for the tools in `tools` (list_dir, read_file, search, find_symbol).
+and `chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None)`
+(return the reply text). `emit(str)` streams progress. For `chat` you may use Codeviz's own repo
+tools: call `run_tool(name, args)` for the tools in `tools` (list_dir, read_file, search,
+find_symbol, plus `run_command` when the user enabled Shell and you declared it).
+`capabilities` only contains what you declared; plugins written before it existed (no
+`capabilities` parameter) are still called without it.
 Set `self.last_model` to the model that answered. See `codeviz/llm/providers.py` for the
 built-in providers as references.
 

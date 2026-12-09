@@ -19,16 +19,19 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .explain import Level, Part, chat_turn, generate_level
+from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
-from .indexer import analyze_repo
+from .indexer import analyze_repo, code_highlights, modules_in_scope
 from .jobs import JobManager
 from .llm import PRESETS, Provider, ProviderConfig, make_provider
+from .llm.providers import caps
 from .llm.plugin_guide import build_guide, write_guide
 from .llm.plugins import as_dicts as plugin_dicts
 from .llm.plugins import default_plugin_dirs, discover, make_plugin_provider
 from .settings import AppSettings, describe_folder
-from .sources import clone_name, is_git_url, resolve_source
+from .codebrowse import (BrowseError, code_refs, definitions, resolve_locator, file_owners, file_tree, owner_chain, read_file,
+                         resolve_names, search)
+from .sources import clone_name, is_git_url, normalize_git_url, resolve_source
 from .store import Store, repo_id_for
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -72,9 +75,21 @@ class LevelIn(BaseModel):
     force: bool = False
 
 
+class ResolveIn(BaseModel):
+    path: str = ""                 # part whose explanation mentions the names ("" = repo)
+    names: list[str]
+
+
+class GuideIn(BaseModel):
+    provider: ProviderIn
+    path: str = ""
+
+
 class ChatIn(BaseModel):
     provider: ProviderIn
-    path: str                      # selected part's path, e.g. "frontend" or "frontend/tokenizer"
+    path: str = ""                 # selected part's path ("frontend/tokenizer"); "" = whole repo
+    view: str = ""                 # repo-wide chat: the diagram level the user is looking at
+    capabilities: dict = {}        # chat agent: {"web", "mcp", "shell"} (D-026)
     message: str
 
 
@@ -217,7 +232,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         indexed, otherwise an indexing job (poll /api/jobs/{id}; its result has repo_id)."""
         src = body.source.strip()
         if is_git_url(src):
-            local = Path(clone_dir) / clone_name(src)
+            local = Path(clone_dir) / clone_name(normalize_git_url(src))
         else:
             local = Path(src).expanduser()
             if not local.is_dir():
@@ -291,10 +306,22 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 nb = neighbours(chain[-1], parent)
                 meta["externals"] = [{"id": p.id, "name": p.name, "tagline": p.tagline, "kind": p.kind,
                                       "index": parent.parts.index(p)} for p in nb.values()]
-            return store.save_level(rid, path, meta, level.model_dump())
+            index = store.index(rid)
+            result, meta["code_refs"] = code_refs(
+                index, level.model_dump(), lambda p: modules_in_scope(index, p.get("packages") or []))
+            return store.save_level(rid, path, meta, result)
         job = jobs.submit("level", chain[-1].name if chain else "Top level", work)
         running[(rid, path)] = job.id
         return job.to_dict()
+
+    def effective_caps(cfg: ProviderConfig, requested: dict) -> dict:
+        """What the user asked for, limited to what this provider supports (D-026)."""
+        if cfg.kind == "plugin":
+            info = next((p for p in discover(plugin_dirs) if p.id == cfg.plugin), None)
+            supported = set(info.capabilities) if info else set()
+        else:
+            supported = {c for p in PRESETS if p["kind"] == cfg.kind for c in p.get("capabilities", [])}
+        return {k: v and k in supported for k, v in caps(requested).items()}
 
     # ---- conversations about a selected part
     @app.get("/api/repos/{rid}/chat")
@@ -311,21 +338,175 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     @app.post("/api/repos/{rid}/chat")
     def chat(rid: str, body: ChatIn):
         need_repo(rid)
-        chain = resolve_chain(rid, body.path)
-        if not chain:
-            raise HTTPException(400, "select a part first")
+        chain = resolve_chain(rid, body.path)        # [] = repo-wide conversation
+        top = store.get_level(rid, "") if not chain else None
+        overview = load_level(top["result"]) if top else None
+        view_chain, view_level = [], None
+        if not chain and body.view:
+            try:
+                view_chain = resolve_chain(rid, body.view)
+            except HTTPException:
+                view_chain = []                       # stale view (e.g. regenerated diagram): ignore
+            rec = store.get_level(rid, body.view) if view_chain else None
+            view_level = load_level(rec["result"]) if rec else None
         cfg = body.provider.config()
-        history = [*store.get_chat(rid, body.path)["messages"],
-                   {"role": "user", "content": body.message.strip()}]
+        agent_caps = effective_caps(cfg, body.capabilities)
+        user_msg = {"role": "user", "content": body.message.strip()}
+        if not chain and body.view:
+            user_msg["view"] = body.view              # shown in the UI as "asked while viewing …"
+        history = [*store.get_chat(rid, body.path)["messages"], user_msg]
 
         def work(emit):
             provider = provider_factory(cfg)
             reply = chat_turn(provider, store.index(rid), chain,
-                              [{"role": m["role"], "content": m["content"]} for m in history], emit)
+                              [{"role": m["role"], "content": m["content"]} for m in history], emit,
+                              overview=overview, view_chain=view_chain, view_level=view_level,
+                              capabilities=agent_caps)
             model = getattr(provider, "last_model", None) or cfg.model
-            msgs = [*history, {"role": "assistant", "content": reply, "model": model}]
+            used = [k for k, v in agent_caps.items() if v]
+            msgs = [*history, {"role": "assistant", "content": reply, "model": model,
+                               **({"capabilities": used} if used else {})}]
             return store.save_chat(rid, body.path, msgs, provider_meta(cfg))
-        return jobs.submit("chat", chain[-1].name, work).to_dict()
+        title = chain[-1].name if chain else store.index(rid)["repo_name"]
+        return jobs.submit("chat", title, work).to_dict()
+
+    # ---- code views (PLAN-0.7 §4-6): key code, file tree, file, search, definitions
+    def browse_index(rid: str) -> dict:
+        need_repo(rid)
+        index = store.index(rid)
+        if not Path(index["repo"]).is_dir():
+            raise HTTPException(404, f"The source folder is gone: {index['repo']}. Re-add the codebase "
+                                     f"(or restore the folder) to browse its code.")
+        return index
+
+    @app.get("/api/repos/{rid}/code")
+    def code(rid: str, path: str = ""):
+        """Key code for a part (path) or the whole repo (path="")."""
+        need_repo(rid)
+        chain = resolve_chain(rid, path)
+        if chain and not chain[-1].packages:
+            return {"files": 0, "loc": 0, "entry_points": [], "central_files": [], "symbols": [],
+                    "note": "This part isn't tied to specific packages, so there's no key code to list."}
+        index = store.index(rid)
+        out = code_highlights(index, chain[-1].packages if chain else None)
+        out["start"], out["start_source"] = start_items(rid, path, chain)
+        out["groups"] = code_groups(rid, path, index)
+        return out
+
+    def start_items(rid: str, path: str, chain: list[Part]) -> tuple[list[dict], str]:
+        """Where to start reading (D-029): the part's own key_code from its diagram level, else a
+        stored code guide. Each item: {name, why, path, line, end_line, kind}. Source says which."""
+        if chain and chain[-1].explain.key_code:
+            rec = store.get_level(rid, path.rpartition("/")[0]) or {}
+            refs = (rec.get("meta") or {}).get("code_refs") or {}
+            items = [{"name": k.name, "why": k.why, **refs[k.code]} for k in chain[-1].explain.key_code if k.code in refs]
+            if items:
+                return items, "diagram"
+        guide = store.get_guide(rid, path)
+        if guide:
+            refs = guide.get("code_refs") or {}
+            return [{"name": k["name"], "why": k["why"], **refs[k["code"]]}
+                    for k in guide["result"].get("items", []) if k.get("code") in refs], "guide"
+        return [], ""
+
+    def code_groups(rid: str, path: str, index: dict) -> list[dict]:
+        """What's inside, described: the parts of the level below `path` (the top level for the
+        repo), each with its tagline and a few key classes/functions — AI-picked when the level has
+        key_code, else documented symbols from the static index. [] if that level isn't generated."""
+        rec = store.get_level(rid, path)
+        if not rec:
+            return []
+        refs = (rec.get("meta") or {}).get("code_refs") or {}
+        groups = []
+        for p in rec["result"].get("parts", []):
+            ex = p.get("explain") or {}
+            items = [{"name": k["name"], "why": k["why"], **refs[k["code"]]}
+                     for k in ex.get("key_code") or [] if k.get("code") in refs][:3]
+            files = 0
+            if p.get("packages"):
+                hl = code_highlights(index, p["packages"], limit=3)
+                files = hl["files"]
+                if not items:
+                    syms = sorted(hl["symbols"], key=lambda s: not s.get("doc"))[:3]
+                    items = [{"name": s["name"], "why": s.get("doc", ""), "path": s["path"], "line": s["line"],
+                              "end_line": s.get("end_line", s["line"]), "kind": s["kind"]} for s in syms]
+            groups.append({"id": p["id"], "name": p["name"], "tagline": p.get("tagline", ""),
+                           "kind": p.get("kind", "subsystem"), "can_dive": p.get("can_dive", False),
+                           "files": files, "items": items})
+        return groups
+
+    @app.post("/api/repos/{rid}/guide")
+    def make_guide(rid: str, body: GuideIn):
+        """Ask the LLM where to start reading in a part / the repo (D-029); result in /code."""
+        need_repo(rid)
+        chain = resolve_chain(rid, body.path)
+        cfg = body.provider.config()
+
+        def work(emit):
+            index = store.index(rid)
+            guide = generate_code_guide(provider_factory(cfg), index, chain, emit).model_dump()
+            scope = modules_in_scope(index, chain[-1].packages) if chain and chain[-1].packages else None
+            refs = {}
+            for k in guide["items"]:
+                hit = resolve_locator(index, k["code"], scope)
+                if hit:
+                    refs[k["code"]] = hit
+            guide["items"] = [k for k in guide["items"] if k["code"] in refs]
+            return store.save_guide(rid, body.path, provider_meta(cfg), guide, refs)
+        return jobs.submit("guide", chain[-1].name if chain else "Whole codebase", work).to_dict()
+
+    @app.get("/api/repos/{rid}/tree")
+    def tree(rid: str, level: str = ""):
+        """All files, each tagged with the part of diagram level `level` that owns it."""
+        index = browse_index(rid)
+        rec = store.get_level(rid, level)
+        parts = rec["result"]["parts"] if rec else []
+        out = file_tree(index, file_owners(index, parts) if parts else None)
+        out["parts"] = [{"id": p["id"], "name": p["name"], "kind": p.get("kind", "subsystem")} for p in parts]
+        out["repo"] = index["repo"]
+        return out
+
+    @app.get("/api/repos/{rid}/file")
+    def file(rid: str, path: str):
+        try:
+            return read_file(browse_index(rid), path)
+        except BrowseError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/repos/{rid}/search")
+    def code_search(rid: str, q: str):
+        return search(browse_index(rid), q)
+
+    @app.post("/api/repos/{rid}/resolve")
+    def resolve(rid: str, body: ResolveIn):
+        """Code locations for names mentioned in an explanation (links in the Explain tab)."""
+        index = browse_index(rid)
+        chain = resolve_chain(rid, body.path)
+        scope = modules_in_scope(index, chain[-1].packages) if chain and chain[-1].packages else None
+        return resolve_names(index, body.names, scope)
+
+    @app.get("/api/repos/{rid}/owner")
+    def owner(rid: str, path: str):
+        """Which diagram part owns a file, at every generated level (code → diagram)."""
+        need_repo(rid)
+        index = store.index(rid)
+        levels: dict[str, dict] = {}
+        level_path = ""
+        while True:                                   # follow the owning part down while levels exist
+            rec = store.get_level(rid, level_path)
+            if not rec:
+                break
+            levels[level_path] = rec["result"]
+            chain = owner_chain(index, path, levels)
+            if not chain or chain[-1]["level"] != level_path:
+                break
+            level_path = f"{level_path}/{chain[-1]['id']}".strip("/")
+        return {"chain": owner_chain(index, path, levels)}
+
+    @app.get("/api/repos/{rid}/definitions")
+    def code_definitions(rid: str, name: str):
+        need_repo(rid)
+        return definitions(store.index(rid), name)
 
     # ---- jobs
     @app.get("/api/jobs/{jid}")
