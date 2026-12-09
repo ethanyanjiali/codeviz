@@ -40,6 +40,7 @@ const ICON_PATHS = {
   interface: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
+  server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   external: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
@@ -73,9 +74,9 @@ async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined });
   if (!r.ok) {
-    let msg = r.statusText;
-    try { msg = (await r.json()).detail || msg; } catch {}
-    const e = new Error(msg); e.status = r.status; throw e;
+    let msg = r.statusText, info = null;
+    try { const j = await r.json(); msg = j.detail || msg; info = j.error_info || null; } catch {}
+    const e = new Error(msg); e.status = r.status; if (info) e.info = info; throw e;
   }
   return r.json();
 }
@@ -87,14 +88,143 @@ async function waitJob(job, onLog = () => {}) {
     onLog(j.log || []);
     if (j.status === "done") return j.result;
     if (j.status === "error") { const e = new Error(j.error || "Job failed"); e.info = j.error_info; e.log = j.log; throw e; }
+    if (j.status === "cancelled") { const e = new Error("Cancelled"); e.cancelled = true; throw e; }
     await sleep(900);
-    try { j = await api(`/api/jobs/${job.id}`); } catch { /* transient; keep polling */ }
+    try { j = await api(`/api/jobs/${job.id}`); }
+    catch (e) {
+      // 404: the backend restarted and in-memory jobs are gone (saved results stay). Anything else
+      // (tunnel drop, sleep): keep polling — the desktop app reconnects (D-030).
+      if (e.status === 404) {
+        const lost = new Error("The backend restarted, so this job stopped");
+        lost.info = { kind: "lost", title: "The backend restarted, so this job stopped",
+          hint: "Anything it had already saved is kept. Start it again to continue.", detail: "" };
+        throw lost;
+      }
+    }
   }
 }
 
 /* ------------------------------------------------------------ provider */
 function providerBody() {
-  return { ...state.provider, api_key: state.apiKey || null };
+  // Remote connections never receive keys typed on the Mac (D-030); the dev box uses its own env.
+  return { ...state.provider, api_key: state.conn?.mode === "remote" ? null : (state.apiKey || null) };
+}
+
+/* Settings → Connections (desktop app, local window only; D-030). The list lives on the Mac. */
+const CN_PROVIDERS = [["claude_code", "Claude Code CLI"], ["codex_cli", "Codex CLI"], ["antigravity_cli", "Antigravity CLI"],
+  ["grok_cli", "Grok Build CLI"], ["anthropic", "Anthropic API (key in the box's env)"]];
+const cnProgress = {};                       // id -> last progress line
+const cnBusy = {};
+
+async function renderConnections() {
+  const api_ = window.codevizDesktop?.connections;
+  if (!api_) return;
+  const list = await api_.list();
+  $("#cnList").innerHTML = list.length ? list.map((c) => `
+    <div class="store-card cn-item" data-id="${esc(c.id)}">
+      <div class="cn-top"><i class="ic" data-ic="server"></i><b>${esc(c.name || c.host)}</b>
+        <span class="cl-meta">${esc(c.host)}</span>${c.open ? `<span class="badge">open</span>` : ""}</div>
+      <div class="cn-meta">${c.roots.map((r) => `<code>${esc(r)}</code>`).join(" ")}
+        · ${c.providers.length ? esc(c.providers.join(", ")) : "browse only"}${c.caps.length ? ` · chat: ${esc(c.caps.join(", "))}` : ""}</div>
+      <div class="cn-status muted">${esc(cnProgress[c.id] || "")}</div>
+      <div class="store-actions"><button class="btn primary sm" data-act="open"${cnBusy[c.id] ? " disabled" : ""}>${c.open ? "Show window" : cnBusy[c.id] ? "Connecting…" : "Connect"}</button>
+        <button class="btn sm" data-act="edit">Edit</button><button class="btn sm ghost" data-act="remove">Remove</button></div>
+      <div class="cn-err"></div>
+    </div>`).join("") : `<div class="muted pad">No dev boxes yet.</div>`;
+  hydrateIcons($("#cnList"));
+  $$("#cnList .cn-item").forEach((el) => {
+    const c = list.find((x) => x.id === el.dataset.id);
+    $("[data-act=open]", el).onclick = () => connectRemote(c, el);
+    $("[data-act=edit]", el).onclick = () => fillConnForm(c);
+    $("[data-act=remove]", el).onclick = async () => {
+      if (!confirm(`Remove ${c.name || c.host}? Codeviz on the box and its data stay there (~/.codeviz).`)) return;
+      await api_.remove(c.id); renderConnections();
+    };
+  });
+  if (!$("#cnProvs").children.length) fillConnForm(null);
+}
+
+function connErr(e) {
+  try { const j = JSON.parse(String(e.message).replace(/^Error invoking remote method '[^']+': (Error: )?/, "")); return { message: j.title, info: { ...j, kind: "remote" } }; }
+  catch { return { message: e.message }; }
+}
+
+async function connectRemote(c, el) {
+  cnBusy[c.id] = true; cnProgress[c.id] = "Connecting…"; renderConnections();
+  try { await window.codevizDesktop.connections.open(c.id); cnProgress[c.id] = ""; }
+  catch (e) {
+    cnProgress[c.id] = "";
+    delete cnBusy[c.id]; await renderConnections();
+    const box = $(`#cnList .cn-item[data-id="${c.id}"] .cn-err`);
+    if (box) renderError(box, connErr(e), { retry: () => connectRemote(c) });
+    return;
+  }
+  delete cnBusy[c.id]; renderConnections();
+}
+
+function fillConnForm(c) {
+  $("#cnId").value = c?.id || "";
+  $("#cnHost").value = c?.host || ""; $("#cnName").value = c?.name || "";
+  $("#cnRoots").value = (c?.roots || []).join("\n"); $("#cnPython").value = c?.python || "";
+  const known = CN_PROVIDERS.map(([id]) => id);
+  $("#cnProvs").innerHTML = CN_PROVIDERS.map(([id, label]) =>
+    `<label><input type="checkbox" data-prov="${id}"${c?.providers.includes(id) ? " checked" : ""}> ${esc(label)}</label>`).join("");
+  $("#cnProvExtra").value = (c?.providers || []).filter((p) => !known.includes(p)).join(", ");
+  $$("#cnForm [data-ccap]").forEach((b) => { b.checked = !!c?.caps.includes(b.dataset.ccap); });
+  $("#cnFormTitle").textContent = c ? `Edit ${c.name || c.host}` : "Add a dev box";
+  $("#cnSave").textContent = c ? "Save changes" : "Save";
+  $("#cnCancel").classList.toggle("hidden", !c);
+  $("#cnErr").innerHTML = "";
+}
+
+function wireConnections() {
+  if (!window.codevizDesktop?.connections) return;
+  $("#navConnections").classList.remove("hidden");
+  window.codevizDesktop.connections.onProgress(({ id, line }) => {
+    cnProgress[id] = line;
+    const el = $(`#cnList .cn-item[data-id="${id}"] .cn-status`);
+    if (el) el.textContent = line;
+  });
+  $("#cnCancel").onclick = () => fillConnForm(null);
+  $("#cnForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const providers = [...$$("#cnProvs input:checked").map((b) => b.dataset.prov),
+      ...$("#cnProvExtra").value.split(",").map((s) => s.trim()).filter(Boolean)];
+    const conn = { id: $("#cnId").value || undefined, host: $("#cnHost").value, name: $("#cnName").value,
+      roots: $("#cnRoots").value.split("\n"), providers, python: $("#cnPython").value,
+      caps: $$("#cnForm [data-ccap]").filter((b) => b.checked).map((b) => b.dataset.ccap) };
+    try { await window.codevizDesktop.connections.save(conn); fillConnForm(null); renderConnections(); }
+    catch (err) { renderError($("#cnErr"), connErr(err)); }
+  };
+}
+
+/* In a remote window: the tunnel dropped / came back (desktop main reconnects on its own). */
+function wireConnState() {
+  window.codevizDesktop?.onConnState?.((s) => {
+    const bar = $("#connBanner");
+    if (s.state === "connected") {
+      if (!s.backendRestarted) { bar.classList.add("hidden"); return; }
+      bar.textContent = "Reconnected. The backend on the dev box had restarted, so running jobs stopped; saved results are kept.";
+      setTimeout(() => bar.classList.add("hidden"), 9000);
+      return;
+    }
+    bar.textContent = `Reconnecting to ${state.conn?.host || "the dev box"}…${s.error ? ` (${s.error})` : ""}`;
+    bar.classList.remove("hidden");
+  });
+}
+
+/* Remote connection (D-030): where this backend runs; browse-only when no provider is approved. */
+async function loadConnection() {
+  try { state.conn = await api("/api/connection"); } catch { state.conn = { mode: "local" }; }
+  const remote = state.conn.mode === "remote";
+  $("#connPill").classList.toggle("hidden", !remote);
+  document.body.classList.toggle("browse-only", !!state.conn.browse_only);
+  if (!remote) return;
+  $("#connName").textContent = state.conn.host;
+  $("#connPill").title = `Codeviz runs on ${state.conn.host}. Source folders: ${state.conn.roots.join(", ")}`
+    + (state.conn.browse_only ? "\nBrowse-only: no AI provider is approved for this connection." : "");
+  const hint = `Folder on ${state.conn.host}, under ${state.conn.roots[0]}`;
+  ["#addInput", "#heroInput"].forEach((s) => { const el = $(s); if (el) el.placeholder = hint; });
 }
 
 async function loadPresets() {
@@ -210,15 +340,19 @@ function renderError(el, err, { retry } = {}) {
 
 async function addRepo(source, statusEl) {
   statusEl.className = "status-line";
-  statusEl.textContent = "Starting…";
+  statusEl.innerHTML = `<span class="sl-text">Starting…</span><button type="button" class="sl-cancel hidden">Cancel</button>`;
   try {
     const job = await api("/api/repos", { method: "POST", body: { source } });
-    const res = await waitJob(job, (log) => { if (log.length) statusEl.textContent = log[log.length - 1]; });
+    const cancel = $(".sl-cancel", statusEl);
+    cancel.classList.remove("hidden");             // big folders take a while (D-030): let the user stop
+    cancel.onclick = () => { cancel.disabled = true; api(`/api/jobs/${job.id}/cancel`, { method: "POST" }).catch(() => {}); };
+    const res = await waitJob(job, (log) => { if (log.length) $(".sl-text", statusEl).textContent = log[log.length - 1]; });
     statusEl.classList.add("hidden");
     closePopovers();
     await loadRepos();
     await selectRepo(res.repo_id);
   } catch (e) {
+    if (e.cancelled) { statusEl.className = "status-line"; statusEl.textContent = "Cancelled."; return; }
     renderError(statusEl, e, { retry: () => addRepo(source, statusEl) });
   }
 }
@@ -269,6 +403,13 @@ async function openLevel(path, { sel = null, force = false } = {}) {
   if (!force) {
     try { rec = await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(path)}`); }
     catch (e) { if (e.status !== 404) return showBusyError(e.message, path); }
+  }
+  if (!rec && state.conn?.browse_only) {
+    // D-030: no approved AI provider on this connection — nothing can be mapped; browse code instead.
+    clearDiagram();
+    showBusyError(`Browse-only connection: no AI provider is approved for ${state.conn.host}, so diagrams can't be made. `
+      + "Use the Code view, or approve a provider in Settings → Connections on the Mac.", path);
+    return;
   }
   if (!rec) {
     clearDiagram();
@@ -461,8 +602,12 @@ function highlight(id) {
 function renderMeta(meta) {
   const el = $("#levelMeta");
   if (!meta?.model) { el.classList.add("hidden"); return; }
-  el.textContent = `Mapped by ${meta.model} · ${ago(meta.created_at)}`;
-  el.title = new Date(meta.created_at * 1000).toLocaleString();
+  // D-030: say when the code has moved on since this level was made.
+  const now = state.repo?.revision?.id, then = meta.revision?.id;
+  const moved = now && then && now !== then;
+  el.textContent = `Mapped by ${meta.model} · ${ago(meta.created_at)}${moved ? ` · at ${then.slice(0, 8)}, code is now at ${now.slice(0, 8)}` : ""}`;
+  el.classList.toggle("stale", !!moved);
+  el.title = new Date(meta.created_at * 1000).toLocaleString() + (then ? `\nRevision ${then}` : "");
   el.classList.remove("hidden");
 }
 function ago(ts) {
@@ -675,7 +820,7 @@ async function renderCodeTab(key) {
         <div class="ck-list">${r.start.map(item).join("")}</div></div>`
     : `<div class="sec guide-card"><div><b>Where should I start reading?</b>
         <div class="muted">Ask the AI to pick 4–8 places in ${esc(here)}, in reading order, with a reason for each.</div></div>
-        <button class="btn sm primary" id="guideBtn">Pick key code</button></div>`;
+        <button class="btn sm primary" id="guideBtn">Pick key code</button></div><div id="guideErr"></div>`;
 
   const inside = r.groups?.length
     ? `<div class="sec"><h4>${state.repoPanel ? "Main parts" : `Inside ${esc(here)}`}</h4><div class="groups">${r.groups.map((g, i) => `
@@ -705,19 +850,32 @@ async function renderCodeTab(key) {
   $$(".ck, .code-link", box).forEach((b) => b.onclick = () =>
     openCode({ file: b.dataset.path, line: +b.dataset.line, end: +b.dataset.end, ...(state.repoPanel ? {} : { part: state.sel, level: state.path }) }));
   const gb = $("#guideBtn");
-  if (gb) gb.onclick = async () => {
-    gb.disabled = true; gb.textContent = "Reading the code…";
-    try {
-      const job = await api(`/api/repos/${state.repo.id}/guide`, { method: "POST", body: { provider: providerBody(), path: key } });
-      await waitJob(job, (log) => { const l = [...log].reverse().find(Boolean); if (l && panelKey() === key) gb.textContent = l.length > 40 ? "Reading the code…" : l; });
-      if (panelKey() === key) renderCodeTab(key);
-    } catch (e) {
-      if (panelKey() !== key) return;
-      gb.disabled = false; gb.textContent = "Pick key code";
-      const card = gb.closest(".guide-card"); const err = document.createElement("div");
-      card.after(err); renderError(err, e, { retry: () => gb.click() });
-    }
-  };
+  if (!gb) return;
+  const gk = `${state.repo.id}|${key}`, run = guideJobs[gk];
+  const busy = (text = "Reading the code…") => { gb.disabled = true; gb.textContent = text; };
+  if (run?.running) busy(run.line);
+  else if (run?.error) { renderError($("#guideErr"), run.error, { retry: () => gb.click() }); delete guideJobs[gk]; }
+  gb.onclick = () => { if (!guideJobs[gk]?.running) startGuide(gk, key); busy(); };
+}
+
+/* Code guide jobs live outside the panel (fix: leaving the part and coming back mid-job used to
+   show the idle button while the job kept running). Keyed by repo|part path; the Code tab reads it. */
+const guideJobs = {};
+const codeTabShowing = (gk) => !$("#vCode").classList.contains("hidden") && `${state.repo?.id}|${panelKey()}` === gk;
+
+async function startGuide(gk, key) {
+  const run = guideJobs[gk] = { running: true, line: "Reading the code…" };
+  try {
+    const job = await api(`/api/repos/${gk.split("|")[0]}/guide`, { method: "POST", body: { provider: providerBody(), path: key } });
+    await waitJob(job, (log) => {
+      const l = [...log].reverse().find(Boolean);
+      if (l && l.length <= 40) run.line = l;
+      const b = $("#guideBtn");
+      if (b && codeTabShowing(gk)) b.textContent = run.line;
+    });
+    delete guideJobs[gk];
+  } catch (e) { run.running = false; run.error = e; }
+  if (codeTabShowing(gk)) renderCodeTab(key);
 }
 
 /* Explain (D-028): code names in the text become links to their definition (resolved against the
@@ -832,6 +990,74 @@ function renderMessages(messages, part) {
   }
   box.innerHTML = messages.map(msgHtml).join("");
   box.scrollTop = box.scrollHeight;
+  linkifyChat(box);
+}
+
+/* Chat answers link to code: inline `code`, file references like path/to/x.py:120-140 or
+   x.py#L120, and markdown links to repo files all open the code browser at that spot. Names are
+   checked against the repo first (POST /resolve) — anything that doesn't resolve stays plain. */
+const FILE_REF = /(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,5}(?![\w])(?:(?::|#L)\d+(?:-L?\d+)?)?/g;
+const chatResolved = {};                      // "<repo>|<name>" -> location | null
+
+function splitRef(t) {
+  const m = String(t).trim().replace(/[),.;:]+$/, "").match(/^(.*?)(?:(?::|#L)(\d+)(?:-L?(\d+))?)?$/);
+  return { name: m[1].replace(/\(\)$/, "").replace(/^\.\//, ""), line: m[2] ? +m[2] : null, end: m[3] ? +m[3] : null };
+}
+
+async function linkifyChat(box) {
+  const repo = state.repo?.id;
+  if (!repo) return;
+  const bots = $$(".msg.bot:not([data-linked])", box);
+  if (!bots.length) return;
+  const targets = [];                          // [{node, ref, kind: "code"|"a"|"text"}]
+  for (const bot of bots) {
+    bot.dataset.linked = "1";
+    $$("code", bot).forEach((c) => { if (!c.closest("pre")) targets.push({ node: c, ref: splitRef(c.textContent), kind: "code" }); });
+    $$("a[href]", bot).forEach((a) => {
+      const href = a.getAttribute("href") || "";
+      if (!/^[a-z]+:/i.test(href) && !href.startsWith("#")) targets.push({ node: a, ref: splitRef(decodeURI(href)), kind: "a" });
+    });
+    const walker = document.createTreeWalker(bot, NodeFilter.SHOW_TEXT, { acceptNode: (n) =>
+      n.parentElement.closest("code, pre, a, button") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+    for (let n; (n = walker.nextNode());) if (n.nodeValue.search(FILE_REF) !== -1) targets.push({ node: n, kind: "text" });
+  }
+  const names = new Set();
+  for (const t of targets) {
+    if (t.kind === "text") for (const m of t.node.nodeValue.matchAll(FILE_REF)) names.add(splitRef(m[0]).name);
+    else if (t.ref.name.length > 2 && t.ref.name.length < 200) names.add(t.ref.name);
+  }
+  const want = [...names].filter((n) => !(`${repo}|${n}` in chatResolved));
+  if (want.length) {
+    try {
+      const got = await api(`/api/repos/${repo}/resolve`, { method: "POST", body: { path: state.sel && !state.repoPanel ? partPath(state.sel) : "", names: want } });
+      want.forEach((n) => { chatResolved[`${repo}|${n}`] = got[n] || null; });
+    } catch { return; }                         // source folder gone, offline: leave plain text
+  }
+  const loc = (ref) => {
+    const hit = chatResolved[`${repo}|${ref.name}`];
+    if (!hit) return null;
+    return ref.line ? { ...hit, line: ref.line, end_line: ref.end || ref.line } : hit;
+  };
+  const btn = (label, l, inner) => `<button class="cref chat-ref" data-path="${esc(l.path)}" data-line="${l.line}" data-end="${l.end_line || l.line}" title="${esc(l.path)}:${l.line}">${inner ?? esc(label)}</button>`;
+  for (const t of targets) {
+    if (t.kind === "text") {
+      const text = t.node.nodeValue; let html = "", last = 0, any = false;
+      for (const m of text.matchAll(FILE_REF)) {
+        const l = loc(splitRef(m[0]));
+        if (!l) continue;
+        html += esc(text.slice(last, m.index)) + btn(m[0], l); last = m.index + m[0].length; any = true;
+      }
+      if (any) { const span = document.createElement("span"); span.innerHTML = html + esc(text.slice(last)); t.node.replaceWith(span); }
+    } else {
+      const l = loc(t.ref);
+      if (!l) continue;
+      const wrap = document.createElement("span");
+      wrap.innerHTML = btn("", l, t.kind === "code" ? t.node.outerHTML : esc(t.node.textContent));
+      t.node.replaceWith(wrap.firstChild);
+    }
+  }
+  $$(".chat-ref", box).forEach((b) => b.onclick = () => openCode({ file: b.dataset.path, line: +b.dataset.line, end: +b.dataset.end,
+    ...(state.repoPanel || !state.sel ? {} : { part: state.sel, level: state.path }) }));
 }
 
 const msgHtml = (m) => m.role === "user"
@@ -1310,6 +1536,7 @@ function showSection(sec) {
   if (sec === "model") syncProviderForm();
   if (sec === "appearance") syncThemeSeg();
   if (sec === "storage") renderStorage();
+  if (sec === "connections") renderConnections();
   if (sec === "updates") renderUpdates();
 }
 
@@ -1673,6 +1900,8 @@ function wire() {
   wire();
   wireCode();
   wireCaps();
+  await loadConnection();
+  if (state.conn.mode === "local") wireConnections(); else wireConnState();
   await loadPresets();
   await loadRepos();
   addEventListener("hashchange", routeHash);

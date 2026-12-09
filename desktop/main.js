@@ -9,13 +9,14 @@
 // A second launch hands its request to the running instance (single-instance lock).
 "use strict";
 
-const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain, session } = require("electron");
 const { spawn, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const updater = require("./updater");
+const remote = require("./remote");
 
 // Where the Python backend comes from (D-020), in order:
 //   1. $CODEVIZ_PROJECT
@@ -194,27 +195,130 @@ function stopBackend() {
   }
 }
 
+// ------------------------------------------------------------ remote connections (D-030)
+// Connection list lives on the Mac (<userData>/connections.json, 0600): host alias, source folders,
+// approved providers, chat capabilities. No tokens, keys or source. Each connection opens its own
+// window on an in-memory browser session (nothing from the dev box is cached on disk); main adds
+// the per-launch token header to that session's requests only.
+
+const CONN_FILE = path.join(DATA_DIR, "connections.json");
+const SSH = process.env.CODEVIZ_SSH || "/usr/bin/ssh";             // override for end-to-end tests only
+const remoteSessions = new Map();                            // id -> {conn, win, closing}
+let shellPathCache = null;
+
+const readConns = () => { try { return JSON.parse(fs.readFileSync(CONN_FILE, "utf8")); } catch { return []; } };
+const writeConns = (list) => fs.writeFileSync(CONN_FILE, JSON.stringify(list, null, 2) + "\n", { mode: 0o600 });
+
+function runCmd(cmd, args, { input = null, timeout = 15 * 60 * 1000 } = {}) {
+  return new Promise((resolve) => {
+    shellPathCache = shellPathCache || loginShellPath();
+    const p = spawn(cmd, args, { env: { ...process.env, PATH: shellPathCache }, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    const timer = setTimeout(() => p.kill(), timeout);
+    p.stdout.on("data", (d) => { stdout += d; });
+    p.stderr.on("data", (d) => { stderr += d; if (stderr.length > 200000) stderr = stderr.slice(-100000); });
+    p.on("error", (e) => { clearTimeout(timer); resolve({ code: 127, stdout, stderr: String(e.message) }); });
+    p.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? 1, stdout, stderr }); });
+    if (input != null) p.stdin.end(input); else p.stdin.end();
+  });
+}
+
+function remoteIo(progress) {
+  const uvBin = app.isPackaged && fs.existsSync(BUNDLED_UV) ? BUNDLED_UV : "uv";
+  return {
+    ssh: (args, { input } = {}) => runCmd(SSH, args, { input }),
+    spawnTunnel: (args) => {
+      const p = spawn(SSH, args, { stdio: ["ignore", "ignore", "pipe"] });
+      p.stderr.on("data", (d) => dlog(`tunnel: ${String(d).trim().slice(0, 300)}`));
+      return p;
+    },
+    freePort,
+    fetch: (url) => fetch(url),
+    buildBundle: (probe) => remote.buildBundle({ uv: uvBin, backendDir: PROJECT_DIR, cacheDir: path.join(DATA_DIR, "remote-bundles"),
+      platform: remote.platformFor(probe), pythonVersion: probe.pythonVersion, appVersion: app.getVersion(), run: runCmd, log: progress }),
+    log: (line) => { dlog(`remote: ${line}`); progress(line); },
+  };
+}
+
+function authorize(conn, id) {
+  // Header on this window's session only, for this backend's address only. Re-registering
+  // replaces the previous listener (the port can change after a reconnect).
+  session.fromPartition(`remote-${id}`).webRequest.onBeforeSendHeaders({ urls: [`${conn.url}/*`] }, (d, cb) => {
+    d.requestHeaders["X-Codeviz-Token"] = conn.token;
+    cb({ requestHeaders: d.requestHeaders });
+  });
+}
+
+async function openRemote(id, progress) {
+  const saved = readConns().find((c) => c.id === id);
+  if (!saved) throw new remote.RemoteError("Unknown connection");
+  const existing = remoteSessions.get(id);
+  if (existing?.win && !existing.win.isDestroyed()) { existing.win.focus(); return { focused: true }; }
+  const conn = new remote.Connection(saved, remoteIo(progress));
+  const r = await conn.connect();
+  authorize(conn, id);
+  const w = createWindow({ partition: `remote-${id}`, title: `Codeviz — ${saved.name || saved.host}`, allowed: () => conn.url });
+  const s = { conn, win: w, closing: false };
+  remoteSessions.set(id, s);
+  w.loadURL(r.url);
+  watchTunnel(s, id);
+  w.on("closed", () => { s.closing = true; conn.close(); remoteSessions.delete(id); dlog(`remote ${id}: window closed, tunnel stopped (backend keeps running)`); });
+  return { url: r.url };
+}
+
+function watchTunnel(s, id) {
+  const t = s.conn.tunnel;
+  t.on("exit", async (code) => {
+    if (s.closing || s.conn.tunnel !== t) return;
+    dlog(`remote ${id}: tunnel exited (${code}); reconnecting`);
+    const tell = (state, extra = {}) => { if (!s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state, ...extra }); };
+    tell("reconnecting");
+    for (let attempt = 0; !s.closing; attempt++) {
+      await new Promise((r) => setTimeout(r, Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))));
+      if (s.closing) return;
+      try {
+        const oldUrl = s.conn.url;
+        const r = await s.conn.reconnect({ newPort: attempt >= 2 });
+        authorize(s.conn, id);
+        if (r.url !== oldUrl) s.win.loadURL(r.url);
+        tell("connected", { backendRestarted: r.backendRestarted });
+        watchTunnel(s, id);
+        return;
+      } catch (e) {
+        dlog(`remote ${id}: reconnect failed: ${e.title || e.message}`);
+        tell("reconnecting", { error: e.title || e.message });
+      }
+    }
+  });
+}
+
 // ------------------------------------------------------------ window
 
-function createWindow() {
-  win = new BrowserWindow({
+function createWindow({ partition = null, title = "Codeviz", allowed = () => baseUrl } = {}) {
+  const w = new BrowserWindow({
     width: 1440, height: 920, minWidth: 900, minHeight: 600,
-    title: "Codeviz",
+    title,
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 18, y: 22 },
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#08090d" : "#f4f5f8",
-    webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, sandbox: true },
+    webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, sandbox: true,
+      ...(partition ? { partition } : {}) },
   });
-  win.loadFile(path.join(__dirname, "splash.html"));
+  if (!partition) {
+    win = w;
+    w.loadFile(path.join(__dirname, "splash.html"));
+    w.on("closed", () => { win = null; });
+  }
   // Links in chat answers etc. open in the default browser, never inside the app window.
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: "deny" }; });
-  win.webContents.on("will-navigate", (e, url) => {
-    if (baseUrl && url.startsWith(baseUrl)) return;
-    if (url.startsWith("file:")) return;
+  w.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: "deny" }; });
+  w.webContents.on("will-navigate", (e, url) => {
+    const base = allowed();
+    if (base && url.startsWith(base)) return;
+    if (url.startsWith("file:") && !partition) return;
     e.preventDefault();
     shell.openExternal(url);
   });
-  win.on("closed", () => { win = null; });
+  return w;
 }
 
 // ------------------------------------------------------------ lifecycle
@@ -234,6 +338,32 @@ if (!app.requestSingleInstanceLock()) {
     if (target !== DATA_DIR && !target.startsWith(DATA_DIR + path.sep)) return false;   // data folder only
     fs.mkdirSync(target, { recursive: true });
     return shell.openPath(target);
+  });
+
+  // ---- remote connections (D-030). Only the local window manages them.
+  const fromLocal = (e) => win && e.sender === win.webContents;
+  const wrapErr = (e) => { const err = new Error(JSON.stringify({ title: e.title || e.message, hint: e.hint || "", detail: e.detail || "" })); return err; };
+  ipcMain.handle("codeviz:conn-list", (e) => (fromLocal(e) ? readConns().map((c) => ({ ...c, open: remoteSessions.has(c.id) })) : []));
+  ipcMain.handle("codeviz:conn-save", (e, c) => {
+    if (!fromLocal(e)) return null;
+    try {
+      const v = remote.validateConnection(c);
+      const list = readConns().filter((x) => x.id !== v.id);
+      list.push(v); writeConns(list);
+      return v;
+    } catch (err) { throw wrapErr(err); }
+  });
+  ipcMain.handle("codeviz:conn-remove", (e, id) => {
+    if (!fromLocal(e)) return false;
+    const s = remoteSessions.get(id);
+    if (s && !s.win.isDestroyed()) s.win.close();
+    writeConns(readConns().filter((x) => x.id !== id));
+    return true;
+  });
+  ipcMain.handle("codeviz:conn-open", async (e, id) => {
+    if (!fromLocal(e)) return null;
+    const progress = (line) => { if (!e.sender.isDestroyed()) e.sender.send("codeviz:conn-progress", { id, line }); };
+    try { return await openRemote(id, progress); } catch (err) { dlog(`remote ${id}: ${err.title || err.message}`); throw wrapErr(err); }
   });
 
   ipcMain.handle("codeviz:choose-folder", async () => {

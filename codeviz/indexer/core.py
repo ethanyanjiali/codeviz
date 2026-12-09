@@ -8,12 +8,33 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import python_lang, regex_langs
-from .fs import is_test_file, read_text, walk
+from ..errors import UserError
+from .fs import BUDGET, Budget, BudgetExceeded, SKIP_DIRS, is_test_file, read_text, vcs_revision, walk
 from .model import ModuleInfo
 from .regex_langs import LANG_BY_EXT
 
 def analyze_repo(repo_path: str, include_tests: bool = False,
-                 include: list[str] | None = None, languages: list[str] | None = None) -> dict:
+                 include: list[str] | None = None, languages: list[str] | None = None,
+                 budget: Budget | None = None) -> dict:
+    """Index a repository within a scan budget (D-030; default: generous). See _analyze."""
+    budget = budget or Budget()
+    token = BUDGET.set(budget)
+    try:
+        return _analyze(repo_path, include_tests, include, languages)
+    except BudgetExceeded as e:
+        root = Path(repo_path).expanduser()
+        subs = sorted(d.name for d in root.iterdir()
+                      if d.is_dir() and not d.is_symlink() and not d.name.startswith(".") and d.name not in SKIP_DIRS)[:40]
+        raise UserError("This folder is too large to index",
+                        f"Scanning stopped: {e}. Open a narrower folder instead"
+                        + (": " + ", ".join(f"`{root / s}`" for s in subs[:12]) + ("…" if len(subs) > 12 else "") if subs else "."),
+                        detail="\n".join(str(root / s) for s in subs), kind="too_large") from None
+    finally:
+        BUDGET.reset(token)
+
+
+def _analyze(repo_path: str, include_tests: bool = False,
+             include: list[str] | None = None, languages: list[str] | None = None) -> dict:
     """Index a repository.
 
     include: optional list of Python top-level package names and/or repo-relative
@@ -98,14 +119,17 @@ def analyze_repo(repo_path: str, include_tests: bool = False,
     for m in modules.values():
         langs[m.lang] = langs.get(m.lang, 0) + m.loc
 
-    fingerprint = hashlib.sha1("\n".join(
-        f"{m.path}:{m.loc}" for m in sorted(modules.values(), key=lambda m: m.path)).encode()
-    ).hexdigest()[:12]
+    # Identity includes the VCS revision (D-030): same paths + line counts at a new commit is new code.
+    revision = vcs_revision(repo)
+    fingerprint = hashlib.sha1(("\n".join(
+        f"{m.path}:{m.loc}" for m in sorted(modules.values(), key=lambda m: m.path))
+        + f"\nrev:{(revision or {}).get('id', '')}").encode()).hexdigest()[:12]
 
     return {
         "repo": str(repo),
         "repo_name": repo.name,
         "fingerprint": fingerprint,
+        "revision": revision,                 # {"vcs", "id"} or None (D-030)
         "options": {"include_tests": include_tests, "include": include, "languages": languages},
         "python_packages": sorted({p for _, p in chosen}),
         "available_python_packages": sorted({p for _, p in py_candidates}),

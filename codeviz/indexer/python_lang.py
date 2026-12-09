@@ -11,7 +11,7 @@ import ast
 import os
 from pathlib import Path
 
-from .fs import NON_LIB_DIRS, SKIP_DIRS, walk
+from .fs import NON_LIB_DIRS, SKIP_DIRS, walk, tick
 from .model import ClassInfo, FuncInfo, ModuleInfo
 
 def _first_line(doc: str | None, limit: int = 200) -> str:
@@ -63,6 +63,7 @@ def package_roots(repo: Path, include_tests: bool) -> list[Path]:
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
                        and (include_tests or d.lower() not in NON_LIB_DIRS)]
+        tick(len(filenames) + 1)
         if "__init__.py" in filenames:
             parent = Path(dirpath).parent
             if not (parent / "__init__.py").exists():

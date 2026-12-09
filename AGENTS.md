@@ -70,6 +70,14 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 ## Status
 _Update this section at the end of every work session._
 
+**2026-12-09 — 0.8 Phase 1 implemented, unreleased: remote dev boxes (D-030, docs/REMOTE.md,
+docs/PLAN-0.8.md).** Backend on the box over SSH (token, roots, approved providers, bundle install
+without a package index, reconnect), Settings → Connections, chat answers link to code. Verified
+end-to-end with a stand-in ssh on this Mac; **not yet on a real Linux box** — next step is the test
+ladder in PLAN-0.8 (synthetic repo → small project → large repo). Phase 2/3 deferred.
+Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
+repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
+
 **2026-12-09 — v0.7.0 published (GitHub release; in-app updates work from here on).** docs/PLAN-0.7.md, D-025..D-027.
 - Repo-wide chat (Ask) that follows the current view; Code tab; code browser + Diagram | Code toggle;
   chat agent capabilities (web / MCP / shell) per provider; plugin protocol 1.1; vendored front-end libs.
@@ -84,6 +92,8 @@ _Update this section at the end of every work session._
   collapsed Files) with an on-demand AI code guide for older levels and the repo. 78 tests. Verified
   live: guide on SGLang Scheduler (Claude subscription, 12 s, 8/8 picks resolved). A freshly
   generated level with key_code hasn't been live-tested yet.
+- Fix (after 0.7.0): "Pick key code" jobs are tracked outside the panel (`guideJobs`), so leaving the
+  part and returning mid-job shows it still running and renders results when done.
 
 **2026-12-09 — in-app updates (D-023) + clone error cards (D-024), shipped in 0.7.0.**
 - Settings → Updates; verified a real self-update (local 0.5.9 build → GitHub v0.6.0).

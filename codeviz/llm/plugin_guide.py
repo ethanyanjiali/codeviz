@@ -45,7 +45,16 @@ Put the plugin in: `{plugin_dir}`
 - [ ] Exactly one JSON object on stdout (last line); progress/logs go to stderr only.
 - [ ] Failures return `{{"ok": false, "error": "..."}}` (or exit non-zero) — never hang; respect timeouts.
 - [ ] Optional: include `"model"` (the model that answered) in responses.
+- [ ] Chat answers cite code repo-relative so Codeviz can link them: `` `Class.method` ``,
+      `path/to/file.py:120-180`, or `[text](path/to/file.py#L120)` — tell the wrapped agent so in its prompt
+      if it tends to print absolute paths.
+- [ ] Works on Linux as well as macOS (remote dev boxes run plugins on the box): no macOS-only paths or
+      tools, credentials from the box's environment or the tool's own sign-in, never from Codeviz.
 - [ ] Both test commands at the end succeed.
+
+If the user will use the plugin on a **remote dev box**, install it on the box in
+`~/.codeviz/data/plugins/` instead (and test it there), and tell the user to add `plugin:<id>` to the
+connection's approved providers in Settings → Connections.
 
 ---
 

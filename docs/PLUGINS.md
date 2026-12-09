@@ -9,6 +9,8 @@ build of Codex or Claude Code, or a company LLM gateway. Installed plugins appea
 - Desktop app: `~/Library/Application Support/Codeviz/plugins/`
 - Web server: `<CODEVIZ_HOME>/plugins/` (the folder you run `uv run codeviz` from, by default)
 - Extra folders: `CODEVIZ_PLUGINS=/path/a:/path/b`
+- Remote dev box (docs/REMOTE.md): `~/.codeviz/data/plugins/` **on the box** — a remote
+  connection runs plugins on the box, never on the Mac.
 
 Add or edit a plugin, then press **Reload** in Settings → Plugins (no restart needed). A plugin
 that fails to load is listed with its error and can't be selected.
@@ -40,6 +42,33 @@ capabilities and must stay read-only.
 **Compatibility:** a manifest with `"protocol": "codeviz-provider/1"` keeps working unchanged: it
 gets 1.0 requests (no `capabilities`) and the UI offers it as read-only. Declare
 `"protocol": "codeviz-provider/1.1"` and `"capabilities": [...]` to opt in.
+
+## Citing code in chat answers
+
+Codeviz turns code references in a chat answer into links that open the code browser at that spot
+(D-030). Ask your agent to cite code in one of these forms — repo-relative, no absolute paths:
+
+- inline code with a name from the repo: `` `Scheduler.run_batch` ``, `` `schedule_batch.py` ``
+- a file with lines: `python/pkg/scheduler.py:120` or `python/pkg/scheduler.py:120-180` (or `#L120`)
+- a markdown link to a repo file: `[the policy](python/pkg/policy.py#L80)`
+
+References are checked against the repo before they become links, so wrong ones simply stay text.
+(Absolute paths under the repo root are trimmed, but repo-relative is more reliable.)
+
+## Plugins on a remote dev box
+
+With a remote connection (docs/REMOTE.md) the backend — and therefore your plugin — runs on the
+box. Install the plugin in `~/.codeviz/data/plugins/` there; nothing on the Mac is used. Also:
+
+- The connection must approve it: add `plugin:<your id>` to the connection's approved providers in
+  Settings → Connections on the Mac. Unapproved plugins are refused by the box.
+- No API keys come from the Mac. Read credentials from the box's environment or the wrapped tool's
+  own sign-in (e.g. its config file); declare `"api_key_env"`-style needs in your `note`.
+- Capabilities are capped by the connection: `shell` is never sent on a remote box, and `web` /
+  `mcp` only if the connection allows them. Your manifest stays the same; just honour the request.
+- `workdir` is a path on the box. Don't assume macOS paths or tools (`open`, `pbcopy`, Homebrew).
+- The box may have no route to public APIs; that's what a plugin wrapping an approved local agent
+  or gateway is for.
 
 ## Option 1: command plugin (any language)
 

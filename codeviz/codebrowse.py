@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .indexer.fs import SKIP_DIRS
@@ -25,6 +26,10 @@ from .indexer.fs import SKIP_DIRS
 MAX_TREE_FILES = 25_000
 MAX_VIEW_BYTES = 1_000_000
 MAX_HITS = 200
+FILE_EXTS = {"py", "pyi", "rs", "go", "ts", "tsx", "js", "jsx", "mjs", "cjs", "c", "cc", "cpp", "cxx", "h", "hh",
+             "hpp", "cu", "cuh", "java", "kt", "scala", "swift", "m", "mm", "rb", "php", "cs", "sh", "proto",
+             "md", "rst", "txt", "yaml", "yml", "toml", "json", "ini", "cfg", "cmake", "bzl", "bazel", "sql"}
+SEARCH_SECONDS = 15                # budget for one text search (D-030)
 
 
 class BrowseError(ValueError):
@@ -36,8 +41,20 @@ def _repo(index: dict) -> Path:
 
 
 def safe_path(index: dict, rel: str) -> Path:
+    """A path inside the codebase folder, for reading only. Rejects absolute paths, `..` and any
+    symlink on the way (the backend runs as the user, so an unconfined read is an arbitrary read;
+    D-030)."""
     repo = _repo(index)
-    p = (repo / (rel or "").lstrip("/")).resolve()
+    rel = rel or ""
+    parts = Path(rel).parts
+    if rel.startswith(("/", "\\")) or Path(rel).is_absolute() or ".." in parts:
+        raise BrowseError("path escapes the repository")
+    p = repo
+    for part in parts:
+        p = p / part
+        if p.is_symlink():
+            raise BrowseError("symlinks aren't followed")
+    p = p.resolve()
     if p != repo and repo not in p.parents:
         raise BrowseError("path escapes the repository")
     return p
@@ -58,6 +75,8 @@ def file_tree(index: dict, owners: dict | None = None) -> dict:
             if fn.startswith(".") and fn not in (".gitignore", ".env.example"):
                 continue
             full = Path(dirpath) / fn
+            if full.is_symlink():
+                continue
             rel = full.relative_to(repo).as_posix()
             m = mods.get(rel, {})
             try:
@@ -112,16 +131,29 @@ def search(index: dict, query: str, limit: int = MAX_HITS) -> dict:
     repo = _repo(index)
     hits: list[dict] = []
     rg = shutil.which("rg")
+    timed_out = False
     if rg:
-        r = subprocess.run([rg, "--fixed-strings", "--ignore-case", "--line-number", "--no-heading",
-                            "--color=never", "--max-columns=300", "--max-filesize=1M", "--", query, "."],
-                           cwd=repo, capture_output=True, text=True, timeout=30)
-        for line in r.stdout.splitlines():
-            parts = line.split(":", 2)
-            if len(parts) == 3 and parts[1].isdigit():
-                hits.append({"path": parts[0].removeprefix("./"), "line": int(parts[1]), "text": parts[2].strip()[:300]})
-                if len(hits) > limit:
-                    break
+        # Streamed and budgeted (D-030): stop reading at `limit` hits or SEARCH_SECONDS, whichever
+        # comes first, so a huge folder can't hang the request or buffer unbounded output.
+        proc = subprocess.Popen([rg, "--fixed-strings", "--ignore-case", "--line-number", "--no-heading",
+                                 "--color=never", "--max-columns=300", "--max-filesize=1M", "--max-count=20",
+                                 "--", query, "."], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True)
+        timer = threading.Timer(SEARCH_SECONDS, proc.kill)
+        timer.start()
+        try:
+            for line in proc.stdout:
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    hits.append({"path": parts[0].removeprefix("./"), "line": int(parts[1]), "text": parts[2].strip()[:300]})
+                    if len(hits) > limit:
+                        break
+        finally:
+            timed_out = not timer.is_alive() and proc.poll() is not None and proc.returncode < 0
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
     else:
         needle = query.lower()
         for f in file_tree(index)["files"]:
@@ -138,7 +170,7 @@ def search(index: dict, query: str, limit: int = MAX_HITS) -> dict:
                         break
             if len(hits) > limit:
                 break
-    return {"hits": hits[:limit], "truncated": len(hits) > limit}
+    return {"hits": hits[:limit], "truncated": len(hits) > limit or timed_out, "timed_out": timed_out}
 
 
 def definitions(index: dict, name: str) -> list[dict]:
@@ -242,12 +274,22 @@ def resolve_names(index: dict, names: list[str], scope: set[str] | None = None) 
                 "kind": kind, "name": f"{owner}.{node['name']}" if owner else node["name"]}
 
     route_wanted = {}
+    root = str(index.get("repo", "")).rstrip("/") + "/"
     for raw, key in want.items():
-        if "/" in key and "." in key.rsplit("/", 1)[-1] and " " not in key:      # a file path
+        if key.startswith(root):                                   # agents sometimes quote absolute paths
+            key = key[len(root):]
+        if " " not in key and ("/" in key or key.rsplit(".", 1)[-1].lower() in FILE_EXTS) \
+                and "." in key.rsplit("/", 1)[-1]:                 # a file path
             hit = paths.get(key) or min(((mn, m) for p, (mn, m) in paths.items() if p.endswith("/" + key)),
                                         key=lambda t: (not in_scope(t[0]), len(t[1]["path"])), default=None)
             if hit:
                 found[raw] = {"path": hit[1]["path"], "line": 1, "end_line": 1, "kind": "file", "name": key}
+            else:                                                  # not indexed (docs, configs): on disk?
+                try:
+                    if safe_path(index, key).is_file():
+                        found[raw] = {"path": key, "line": 1, "end_line": 1, "kind": "file", "name": key}
+                except (BrowseError, OSError):
+                    pass
             continue
         r = _ROUTE.match(key)
         if r and len(r.group(2)) > 1:
