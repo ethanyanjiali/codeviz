@@ -70,7 +70,7 @@ repos/                clones (git-ignored)    .codeviz-data/  cache (git-ignored
 ## Status
 _Update this section at the end of every work session._
 
-**2026-12-09 — v0.7 features implemented, unreleased (next release: 0.7.0).** docs/PLAN-0.7.md, D-025..D-027.
+**2026-12-09 — v0.7.0 published (GitHub release; in-app updates work from here on).** docs/PLAN-0.7.md, D-025..D-027.
 - Repo-wide chat (Ask) that follows the current view; Code tab; code browser + Diagram | Code toggle;
   chat agent capabilities (web / MCP / shell) per provider; plugin protocol 1.1; vendored front-end libs.
 - Backward compatibility is now a standing rule (D-027): old levels/indexes/chats/plugins keep working.
@@ -85,7 +85,7 @@ _Update this section at the end of every work session._
   live: guide on SGLang Scheduler (Claude subscription, 12 s, 8/8 picks resolved). A freshly
   generated level with key_code hasn't been live-tested yet.
 
-**2026-12-09 — in-app updates (D-023) + clone error cards (D-024), unreleased (ships with 0.7.0).**
+**2026-12-09 — in-app updates (D-023) + clone error cards (D-024), shipped in 0.7.0.**
 - Settings → Updates; verified a real self-update (local 0.5.9 build → GitHub v0.6.0).
 - Clone failures show cause + fix + raw output; git never prompts. 56 Python tests + 7 node tests.
 - Fixed while testing: a local `upd` helper in the init code shadowed the update state.
