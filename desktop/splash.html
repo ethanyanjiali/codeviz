@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Codeviz</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; -webkit-app-region: drag; }
+  body { display: grid; place-items: center; font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
+    background: #08090d; color: #a3a8ba; }
+  @media (prefers-color-scheme: light) { body { background: #f4f5f8; color: #4d5366; } }
+  .wrap { display: flex; flex-direction: column; align-items: center; gap: 18px; }
+  .logo { width: 54px; height: 54px; border-radius: 16px;
+    background: conic-gradient(from 210deg, #8ea2ff, #b48cff, #4fd1c5, #8ea2ff);
+    box-shadow: 0 0 30px rgba(142, 162, 255, .5); animation: breathe 1.8s ease-in-out infinite; }
+  @keyframes breathe { 50% { transform: scale(.9); opacity: .75; } }
+</style>
+</head>
+<body><div class="wrap"><div class="logo"></div><div>Starting Codeviz…</div></div></body>
+</html>

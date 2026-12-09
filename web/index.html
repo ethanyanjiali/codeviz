@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>codeviz</title>
+<link rel="stylesheet" href="/static/style.css">
+<script>
+  // Apply the saved theme (or the OS preference) before first paint.
+  document.documentElement.dataset.theme = localStorage.getItem("codeviz.theme")
+    || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+</script>
+<script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="https://unpkg.com/marked@12.0.2/marked.min.js"></script>
+<script src="https://unpkg.com/dompurify@3.1.6/dist/purify.min.js"></script>
+</head>
+<body>
+<!-- Diagram canvas (full screen) -->
+<div id="stage" class="stage">
+  <div id="world" class="world">
+    <svg id="edges" class="edges" aria-hidden="true">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M1,1 L9,5 L1,9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </marker>
+      </defs>
+    </svg>
+    <div id="nodes"></div>
+    <div id="edgeLabels"></div>
+  </div>
+</div>
+
+<!-- Floating top bar -->
+<header class="topbar">
+  <div class="cluster glass">
+    <div class="logo" aria-hidden="true"></div>
+    <button id="repoBtn" class="pill" aria-haspopup="true">
+      <span id="repoName">No codebase</span><i class="ic" data-ic="chevron"></i>
+    </button>
+    <nav id="crumbs" class="crumbs" aria-label="Diagram level"></nav>
+  </div>
+  <div class="cluster glass">
+    <button id="themeBtn" class="pill theme-btn" title="Toggle light / dark"><i class="ic" data-ic="moon"></i></button>
+    <button id="settingsBtn" class="pill theme-btn" title="Settings"><i class="ic" data-ic="gear"></i></button>
+    <button id="modelBtn" class="pill" aria-haspopup="true">
+      <span class="dot live"></span><span id="modelName">Claude</span><i class="ic" data-ic="chevron"></i>
+    </button>
+  </div>
+</header>
+
+<!-- Repo popover -->
+<div id="repoPop" class="popover glass hidden" style="left:16px">
+  <div class="pop-title">Codebases</div>
+  <div id="repoList" class="pop-list"></div>
+  <form id="addForm" class="add-row">
+    <input id="addInput" placeholder="Local path or git URL" autocomplete="off" spellcheck="false">
+    <button class="btn primary sm">Add</button>
+  </form>
+  <div id="addStatus" class="status-line hidden"></div>
+</div>
+
+<div id="levelMeta" class="level-meta glass hidden"></div>
+
+<!-- Zoom controls -->
+<div class="zoom glass">
+  <button id="zoomIn" title="Zoom in"><i class="ic" data-ic="plus"></i></button>
+  <button id="zoomOut" title="Zoom out"><i class="ic" data-ic="minus"></i></button>
+  <button id="zoomFit" title="Fit"><i class="ic" data-ic="fit"></i></button>
+</div>
+
+<!-- Center overlay: empty state / generating -->
+<div id="hero" class="hero hidden">
+  <div class="hero-card glass">
+    <div class="logo big" aria-hidden="true"></div>
+    <h1>Understand any codebase</h1>
+    <form id="heroForm" class="hero-form">
+      <input id="heroInput" placeholder="Local path or git URL" autocomplete="off" spellcheck="false">
+      <button class="btn primary">Analyze</button>
+    </form>
+    <div id="heroRecent" class="recent"></div>
+  </div>
+</div>
+<div id="busy" class="busy hidden" role="status">
+  <div class="orb"><span></span><span></span><span></span></div>
+  <div id="busyTitle" class="busy-title"></div>
+  <div id="busyLine" class="busy-line"></div>
+  <button id="busyRetry" class="btn sm hidden">Retry</button>
+</div>
+
+<div id="tooltip" class="tooltip hidden"></div>
+
+<!-- Settings (D-016) -->
+<div id="settings" class="settings hidden" role="dialog" aria-label="Settings">
+  <div class="settings-sheet glass">
+    <nav class="settings-nav">
+      <div class="settings-title">Settings</div>
+      <a data-sec="codebases" class="on">Codebases</a>
+      <a data-sec="model">Model</a>
+      <a data-sec="plugins">Plugins</a>
+      <a data-sec="storage">Storage</a>
+      <a data-sec="appearance">Appearance</a>
+    </nav>
+    <div class="settings-body">
+      <button id="settingsClose" class="icon-btn settings-close" title="Close"><i class="ic" data-ic="x"></i></button>
+
+      <section data-sec="codebases">
+        <h2>Codebases</h2>
+        <p class="lead-note">Give another app or agent the command below to open that codebase here.
+          Append <code>&amp;path=&lt;level&gt;&amp;sel=&lt;part&gt;</code> to jump to a part.</p>
+        <div id="cbList" class="cb-list"></div>
+      </section>
+
+      <section data-sec="model" class="hidden">
+        <h2>Model</h2>
+        <p class="lead-note">Used for new diagram levels and chat replies.</p>
+        <div class="form-grid">
+          <label class="field"><span>Provider</span><select id="pvPreset"></select></label>
+          <label class="field"><span>Model</span><input id="pvModel" list="pvModels" spellcheck="false"><datalist id="pvModels"></datalist></label>
+          <label class="field" id="pvBaseRow"><span>Base URL</span><input id="pvBaseUrl" spellcheck="false" placeholder="provider default"></label>
+          <label class="field" id="pvKeyRow"><span>API key</span><input id="pvKey" type="password" autocomplete="off" placeholder="from environment"></label>
+          <label class="field"><span>Effort</span><select id="pvEffort"><option value="">default</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
+        </div>
+        <p id="pvNote" class="note"></p>
+      </section>
+
+      <section data-sec="plugins" class="hidden">
+        <h2>Plugins</h2>
+        <p class="lead-note">Custom LLM providers, e.g. an internal Codex or Claude Code build wrapped by a small
+          adapter. Drop a plugin folder or <code>.py</code> file into the plugins folder, then reload.
+          See <code>docs/PLUGINS.md</code>.</p>
+        <div class="plugin-dir"><code id="plDir"></code>
+          <button id="plReveal" class="btn sm">Show in Finder</button>
+          <button id="plReload" class="btn sm">Reload</button></div>
+        <div class="store-card agent-guide">
+          <div><div class="cb-name">Let an agent build a plugin</div>
+            <div class="note">A self-contained guide (protocol, working example source, tests, checklist) an AI agent
+              can follow to wrap your tool and install the plugin here.</div></div>
+          <div class="store-actions">
+            <a id="plGuideDl" class="btn primary sm" href="/api/plugins/guide.md" download="codeviz-plugin-guide.md">Download agent guide</a>
+            <button id="plGuideCopy" class="btn sm">Copy prompt for an agent</button>
+          </div>
+        </div>
+        <div id="plList" class="pl-list"></div>
+      </section>
+
+      <section data-sec="storage" class="hidden">
+        <h2>Storage</h2>
+        <p class="lead-note">Where Codeviz keeps codebase indexes, diagrams and chats. Put it in iCloud Drive to
+          sync between Macs (and, later, view on your phone). Git clones and plugins stay on this Mac.</p>
+        <div class="store-card">
+          <div class="cmd-label">Current location</div>
+          <div class="store-path"><code id="stDir"></code><span id="stBadge" class="badge hidden">iCloud</span></div>
+          <div class="store-actions">
+            <button id="stIcloud" class="btn primary sm hidden">Use iCloud Drive</button>
+            <button id="stChoose" class="btn sm">Choose folder…</button>
+            <button id="stReset" class="btn sm ghost hidden">Reset to default</button>
+          </div>
+          <form id="stManual" class="add-row hidden"><input id="stInput" placeholder="/absolute/path/to/folder" spellcheck="false">
+            <button class="btn sm">Next</button></form>
+        </div>
+        <div id="stConfirm" class="store-card confirm hidden"></div>
+        <p class="note">With iCloud “Optimize Mac Storage”, macOS may offload files; Codeviz downloads them again when
+          needed. To keep everything local, right-click the folder in Finder → <b>Keep Downloaded</b>.</p>
+      </section>
+
+      <section data-sec="appearance" class="hidden">
+        <h2>Appearance</h2>
+        <div class="seg theme-seg" role="radiogroup">
+          <button data-theme-opt="system">System</button><button data-theme-opt="light">Light</button><button data-theme-opt="dark">Dark</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- Right panel -->
+<aside id="panel" class="panel glass" aria-hidden="true">
+  <div class="panel-head">
+    <span id="pDot" class="pdot"></span>
+    <div class="ptitles">
+      <div id="pName" class="pname"></div>
+      <div id="pTag" class="ptag"></div>
+    </div>
+    <button id="pClose" class="icon-btn" title="Close"><i class="ic" data-ic="x"></i></button>
+  </div>
+  <div class="panel-bar">
+    <div class="seg" role="tablist">
+      <span class="seg-ind"></span>
+      <button role="tab" data-view="explain" class="on">Explain</button>
+      <button role="tab" data-view="chat">Chat</button>
+    </div>
+    <button id="pDive" class="btn ghost sm"><i class="ic" data-ic="dive"></i>Dive in</button>
+  </div>
+  <div id="vExplain" class="pview"></div>
+  <div id="vChat" class="pview chat hidden">
+    <div class="ctx"><span id="ctxText"></span><button id="chatReset" class="icon-btn sm" title="New conversation"><i class="ic" data-ic="reset"></i></button></div>
+    <div id="msgs" class="msgs"></div>
+    <form id="chatForm" class="composer">
+      <textarea id="chatInput" rows="1" placeholder="Ask anything about this part…"></textarea>
+      <button id="chatSend" class="send" title="Send"><i class="ic" data-ic="send"></i></button>
+    </form>
+  </div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

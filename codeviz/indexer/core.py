@@ -1,0 +1,122 @@
+"""Orchestrates indexing: chooses files, dispatches to language parsers,
+resolves imports, and assembles the index dict (the JSON contract)."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import asdict
+from pathlib import Path
+
+from . import python_lang, regex_langs
+from .fs import is_test_file, read_text, walk
+from .model import ModuleInfo
+from .regex_langs import LANG_BY_EXT
+
+def analyze_repo(repo_path: str, include_tests: bool = False,
+                 include: list[str] | None = None, languages: list[str] | None = None) -> dict:
+    """Index a repository.
+
+    include: optional list of Python top-level package names and/or repo-relative
+             path prefixes to restrict analysis to. Default: the main Python
+             package(s) plus all non-Python source outside test/tooling dirs.
+    languages: optional list of language names to include (see LANG_BY_EXT).
+    """
+    repo = Path(repo_path).expanduser().resolve()
+    if not repo.is_dir():
+        raise FileNotFoundError(f"Not a directory: {repo}")
+    include = [i.strip().strip("/") for i in (include or []) if i.strip()]
+
+    def path_included(rel: str) -> bool:
+        return not include or any(rel == p or rel.startswith(p + "/") for p in include)
+
+    modules: dict[str, ModuleInfo] = {}
+    py_raw: dict[str, list[str]] = {}
+    other_raw: dict[str, list[tuple[str, str]]] = {}
+
+    # ---- Python packages
+    py_candidates: dict[tuple[Path, str], int] = {}
+    if not languages or "python" in languages:
+        for root in python_lang.package_roots(repo, include_tests):
+            for d in sorted(root.iterdir()):
+                if d.is_dir() and (d / "__init__.py").exists():
+                    py_candidates[(root, d.name)] = python_lang.approx_loc(d, include_tests)
+    if include:
+        chosen = {k for k in py_candidates
+                  if k[1] in include or path_included(str((k[0] / k[1]).relative_to(repo)))}
+    else:
+        biggest = max(py_candidates.values(), default=0)
+        chosen = {k for k, loc in py_candidates.items() if loc >= 0.15 * biggest}
+    for root, pkg in sorted(chosen):
+        for f in walk(root / pkg, include_tests):
+            if f.suffix != ".py" or (not include_tests and is_test_file(f.name)):
+                continue
+            text = read_text(f)
+            if text is None:
+                continue
+            rel = f.relative_to(root)
+            parts = list(rel.with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            name = ".".join(parts)
+            mi, imps = python_lang.parse(f, repo, name, text)
+            modules[name] = mi
+            py_raw[name] = imps
+
+    # ---- Other languages
+    for f in walk(repo, include_tests):
+        lang = LANG_BY_EXT.get(f.suffix.lower())
+        if not lang or lang == "python" or (languages and lang not in languages):
+            continue
+        rel = str(f.relative_to(repo))
+        if not path_included(rel) or (not include_tests and is_test_file(f.name)):
+            continue
+        text = read_text(f)
+        if text is None:
+            continue
+        mi, raw = regex_langs.parse(f, repo, lang, text)
+        # Non-Python sources inside a Python package (e.g. CUDA kernels) group with it.
+        owner = next((root for root, pkg in chosen if root / pkg in f.parents), None)
+        if owner is not None:
+            mi.parts = list(f.relative_to(owner).parts)
+            mi.ns = "py"
+        modules[mi.name] = mi
+        other_raw[mi.name] = raw
+
+    python_lang.resolve(modules, py_raw)
+    regex_langs.resolve(repo, modules, other_raw)
+
+    for m in modules.values():
+        m.entry_reasons = list(dict.fromkeys(m.entry_reasons))[:6]
+        m.is_entry = bool(m.entry_reasons)
+
+    fan_in: dict[str, int] = {n: 0 for n in modules}
+    for m in modules.values():
+        for t in m.imports:
+            fan_in[t] = fan_in.get(t, 0) + 1
+
+    langs: dict[str, int] = {}
+    for m in modules.values():
+        langs[m.lang] = langs.get(m.lang, 0) + m.loc
+
+    fingerprint = hashlib.sha1("\n".join(
+        f"{m.path}:{m.loc}" for m in sorted(modules.values(), key=lambda m: m.path)).encode()
+    ).hexdigest()[:12]
+
+    return {
+        "repo": str(repo),
+        "repo_name": repo.name,
+        "fingerprint": fingerprint,
+        "options": {"include_tests": include_tests, "include": include, "languages": languages},
+        "python_packages": sorted({p for _, p in chosen}),
+        "available_python_packages": sorted({p for _, p in py_candidates}),
+        "languages": dict(sorted(langs.items(), key=lambda kv: -kv[1])),
+        "stats": {
+            "modules": len(modules),
+            "loc": sum(m.loc for m in modules.values()),
+            "classes": sum(len(m.classes) for m in modules.values()),
+            "functions": sum(len(m.functions) for m in modules.values()),
+            "entry_points": sum(1 for m in modules.values() if m.is_entry),
+            "parse_errors": sum(1 for m in modules.values() if m.parse_error),
+        },
+        "modules": {n: {**asdict(m), "fan_in": fan_in.get(n, 0)} for n, m in sorted(modules.items())},
+    }

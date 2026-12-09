@@ -1,0 +1,266 @@
+# Decision log
+
+Newest first. Each entry: what was decided, why, and what it implies. Add an entry for
+every major change (new module, changed interface/contract, changed product direction,
+dependency choice). Never rewrite history; supersede with a new entry instead.
+
+---
+
+## D-020 · 2026-12-09 · Release builds bundle the backend; published on GitHub
+**Decision:** `npm run release` (desktop/scripts/release.js) builds an app with the Python
+backend, web UI, docs and examples copied into `Contents/Resources/backend` (no `project.json`), and
+zips it with `ditto` → `dist/Codeviz-<version>-mac-<arch>.zip`, attached to a GitHub Release. In
+bundled mode the shell runs `uv run --frozen --project <bundle>` with `UV_PROJECT_ENVIRONMENT=
+<userData>/venv`, so nothing is written into the app bundle. Local builds (`npm run build`) still
+record the project folder so edits apply on restart. `desktop/scripts/check-load.js` loads main.js
+with a stubbed electron before every build; `desktop.log` in user data records startup steps, and
+a missing `uv` now shows a dialog instead of hanging.
+**Why:** User wants to download the app on other machines from a public GitHub repo. The first
+release test exposed a load-time bug (a const read before declaration) that made the packaged app
+hang behind an invisible error dialog — hence the pre-build check and startup log.
+**Implies:** Target machines need only `uv` (`brew install uv`; uv fetches Python) and, for the
+default provider, the `claude` CLI logged in. The app is ad-hoc signed and not notarized:
+downloaded copies are quarantined by macOS — first launch via right-click → Open, or
+`xattr -dr com.apple.quarantine /Applications/Codeviz.app`. Builds are Apple-Silicon (arm64) only
+for now.
+
+## D-019 · 2026-12-09 · "Let an agent build a plugin" + Appearance fix
+**Decision:** Settings → Plugins offers **Download agent guide** (`GET /api/plugins/guide.md`) and
+**Copy prompt for an agent** (`POST /api/plugins/guide` writes `_AGENT_GUIDE.md` into the plugins
+folder — ignored by discovery — and the copied prompt points an agent at it). The guide
+(`codeviz/llm/plugin_guide.py`) inlines docs/PLUGINS.md, the verified example plugins' source, test
+commands and an acceptance checklist. Panel tab handlers are scoped to `.panel-bar .seg` — they
+had captured the Appearance buttons' clicks — and buttons get a soft focus-visible ring.
+**Why:** User asked for downloadable instructions other agents can use to build plugins, and
+reported the Appearance control as broken.
+
+## D-018 · 2026-12-08 · Custom data location (iCloud Drive), groundwork for a phone viewer
+**Decision:** `codeviz/settings.py` keeps a local `<CODEVIZ_HOME>/settings.json` whose `data_dir`
+says where the data folder (indexes, levels, chats) lives; default `<CODEVIZ_HOME>/.codeviz-data`.
+Settings → Storage offers "Use iCloud Drive" (`~/Library/Mobile Documents/com~apple~CloudDocs/
+Codeviz`), "Choose folder…" (native picker in the desktop app) and "Reset to default". Switching
+(`POST /api/settings/data-location {path, mode}`) can **move** (copy, then delete the old folder),
+**copy** (keep a backup) or **use** a folder that already holds Codeviz data (e.g. another Mac on
+the same iCloud); move/copy refuse a folder that already has data, targets inside the current
+folder, relative paths, and run only when no job is running. `Store.relocate` swaps the live store.
+iCloud eviction: reads of a file replaced by a `.<name>.icloud` placeholder call `brctl download`
+and wait up to 30 s (`store.materialize`). Git clones and plugins stay local.
+The desktop app's first-run import from the project folder now runs once (marker file), so an
+emptied default folder isn't refilled after moving.
+**Why:** User wants to keep and manage the app's data on iCloud, and later view it on a phone.
+**Implies:** The data folder is plain JSON with the documented layout (store.py, ARCHITECTURE.md
+→ Data contracts) — that is the contract a future phone/web viewer reads (levels + explain +
+chats render without the source code; chat replies and new levels still need a Mac running
+Codeviz with the source). Two Macs writing the same codebase at the same moment can produce iCloud
+conflict copies ("… 2.json"); they are ignored. Index files hold absolute source paths of the Mac
+that indexed them; another Mac re-adds the codebase from its own path or the git URL.
+
+## D-017 · 2026-12-08 · Desktop build is ad-hoc signed (no keychain access)
+**Decision:** `desktop/package.json` sets `build.mac.identity = "-"` (ad-hoc signature) and
+`hardenedRuntime: false`.
+**Why:** By default electron-builder signs with any Apple Development certificate it finds, which
+made macOS prompt for the user's login-keychain password during builds. A local, self-built app
+doesn't need a developer identity; hardened runtime only matters for notarized distribution and,
+combined with ad-hoc signing, can block launch (library validation).
+**Implies:** Builds never touch the keychain. To distribute the app to other machines, switch to a
+Developer ID identity + hardened runtime + notarization.
+
+## D-016 · 2026-12-08 · Settings page; provider plugins (command protocol + Python)
+**Decision:** A Settings sheet (gear button; the model pill opens it at Model; deep link
+`#settings=<section>`) with Codebases (per-codebase copyable `open "codeviz://open?source=…"`,
+plus CLI, agent instructions listing top-level part ids, HTTP pointer; remove a codebase =
+`DELETE /api/repos/{id}`, source untouched), Model (the provider form, moved out of the popover),
+Plugins (discovered plugins with errors, Use, folder, Reload), Appearance (System/Light/Dark).
+Provider plugins (`codeviz/llm/plugins.py`, docs/PLUGINS.md) live in `<CODEVIZ_HOME>/plugins` (+
+`CODEVIZ_PLUGINS`): **command plugins** (`plugin.json` + any executable speaking
+`codeviz-provider/1`: one JSON request on stdin, one JSON response on stdout, stderr = progress)
+and **Python plugins** (`create(config) -> Provider`). They appear as presets `plugin:<id>`
+(`ProviderConfig.kind="plugin"`, `.plugin=<id>`); the server's provider factory resolves them by
+re-discovering on each request (so Reload needs no restart). Examples in `examples/plugins/`.
+**Why:** User wants copyable commands to hand to other apps/agents, and custom LLM providers as
+plugins — e.g. internal Codex / Claude Code builds that need an adapter.
+**Implies:** The command protocol is the stable contract for internal agents (version in
+`protocol`; bump for breaking changes). Plugins run with the user's privileges; chat agents must be
+read-only by contract (adapters enforce it). Verified live: the example command plugin answered a
+chat turn on SGLang (12 s, opus). Broken plugins are listed, never offered as providers.
+
+## D-015 · 2026-12-08 · Electron desktop app + integration interfaces
+**Decision:** `desktop/` is an Electron shell (`main.js`) that starts the Python backend with
+`uv run --project <project> codeviz --port <free port>` (data in `~/Library/Application
+Support/Codeviz`, first run copies the project's `.codeviz-data`), waits for `/api/health`, and
+loads the UI in a native window (hidden-inset title bar; `html.electron` CSS moves the top bar
+right of the traffic lights and makes it a drag region). Integration surface for third-party
+apps (docs/INTEGRATION.md): `codeviz://open?source=…&path=…&sel=…` URL scheme, `--open` CLI args,
+`uv run codeviz open <src>`, the HTTP API (`POST /api/open`, `GET /api/health`) with a discovery
+file `server.json`, and UI deep links `#open=…`. Single-instance: later requests go to the
+running app. Contract version `api: 1`.
+**Why:** User wants a standalone Mac app they can start like any app, and third-party apps that
+must open the visualizer on a given codebase, with startup instructions and an interface.
+**Implies:** The app does not bundle Python: it needs `uv` and this project folder (path baked in
+at build time via `desktop/project.json`; rebuild after moving the folder or override with
+`CODEVIZ_PROJECT`). The backend gets the login-shell PATH so `uv` and `claude` resolve when
+launched from Finder. Bundling Python (e.g. PyInstaller) is the next step if the app must run on
+machines without the project. Build: `cd desktop && npm run build && npm run install-app`
+(ad-hoc signed, hardened runtime off — see D-017; not notarized).
+
+## D-014 · 2026-12-08 · Neighbours outside a dived part; real model + date on each level
+**Decision:** When diving into part P, the prompt lists P's neighbours from the parent level and
+the model returns `Level.external_links` ({external, part, direction in|out, label}); the server
+stores the neighbours' names/kinds/colour index in `meta.externals`. The UI draws them as faded
+dashed "outside" cards — an entry card above (direction in) and/or an exit card below (out), so
+levels read top-to-bottom; inbound links animate. Clicking an outside card goes up and selects it.
+Each level's meta records the model that actually answered (`Provider.last_model`, e.g.
+claude-opus-5-5 instead of "default"), shown bottom-left as "Mapped by … · time ago".
+**Why:** User got lost after diving ("I lost where the entry is after clicking into scheduler")
+and asked to show which model made a level and when.
+**Implies:** Levels generated before D-014 have no external_links (the UI simply shows none);
+regenerate with `force` to add them. Stored levels are loaded tolerantly (`server.load_level`).
+
+## D-013 · 2026-12-08 · Light/dark themes; edge labels placed by the layout engine
+**Decision:** All colours in `web/style.css` are theme variables; `:root[data-theme="light"]`
+overrides them with the light steps of the reference palette. A sun/moon toggle in the top bar
+switches themes and stores the choice (`localStorage["codeviz.theme"]`); with no stored choice the
+app follows the OS setting (an inline `<head>` script sets the theme before first paint). Edge
+labels now get an estimated size in the dagre layout (`labelSize` in `web/app.js`, matching
+`.elabel`'s 190px wrap width), and dagre places them; labels wrap instead of being cut.
+**Why:** User asked for a day/light mode, and reported clipped and overlapping label text: long
+labels on two-way links collided, and the converted SGLang top level had "…"-shortened text
+(the one-off conversion script truncated; it no longer does).
+**Implies:** Add new colours as variables in both theme blocks. Reserving label space makes
+levels taller; that's the price of never-overlapping labels.
+
+## D-012 · 2026-12-08 · Provider interface: `structured` + `chat` (tool_loop removed); schema-title fix
+**Decision:** `Provider.tool_loop` (final-tool loop for traces/answers) is replaced by
+`Provider.chat(system, history, tools, run_tool, emit, workdir)` → markdown reply, implemented by
+all providers (Anthropic, OpenAI-compatible, Claude Code, Fake). The Claude Code provider sends the
+conversation as a transcript on stdin each turn (the CLI runs with `--no-session-persistence`).
+`inline_schema` now drops only pydantic's `title` *annotations*, never a property named `title`.
+**Why:** The redesign (D-011) needs multi-turn conversation, not one-shot structured traces.
+The schema bug was found on the first live dive: `Level.title` was stripped from `properties` but
+left in `required`, making the schema unsatisfiable (Claude Code retried and gave up). It affected
+every provider that uses `inline_schema` (Claude Code, OpenAI-compatible); regression test added.
+**Implies:** Each chat turn re-reads code (no session reuse) — simpler and provider-agnostic, at
+some token cost. Revisit with `claude --resume` and a stable per-repo cwd if turns get slow.
+
+## D-011 · 2026-12-08 · UX redesign: one zoomable diagram + side panel (Explain / Chat)
+**Decision:** The UI is a single full-screen diagram of the system's major parts (labels only).
+Selecting a part opens a right panel with an **Explain** tab (2–4 bullets, interfaces, key terms) and
+a **Chat** tab — an agent conversation that starts with the selected part as context (location in the
+diagram, its explain data, and an outline scoped to its packages). Every part with internal structure
+has a **dive** button that replaces the diagram with that part's own diagram (breadcrumbs go back up).
+Levels are generated on demand per path and cached (`Store.get_level/save_level`, path keys).
+Removed: use-case flows, Ask tab, Structure graph, code snippets/refs, wall-of-text overview,
+job popups. Visual style: dark glass, custom-rendered cards (dagre for layout only, no Cytoscape),
+animated edges, zoom transitions on dive.
+**Why:** User feedback on v0.1: "too many useless stuff"; they keep only the system diagram, want
+diagrams with labels only, details on click, and a conversation per component; "make it look good,
+sleek, not just old school web UI".
+**Implies:** New JSON contract `Level{title, parts[Part{id,name,tagline,kind,packages,can_dive,
+explain}], links[Link]}` (`explain/schemas.py`). `can_dive` is forced false when a part's packages
+match fewer than 3 modules. The chat agent is read-only (no command execution) by default — the user
+did not choose; running cloned code is a security decision to revisit only on request.
+Supersedes D-004's UI specifics and D-008/D-009 (overview components, Structure graph colouring).
+
+## D-010 · 2026-12-08 · "Claude subscription" provider via the Claude Code CLI
+**Decision:** New provider kind `claude_code` (`codeviz/llm/claude_code.py`) runs `claude -p`
+headless with `--json-schema` (structured result) and, for traces/questions, Claude Code's
+built-in read-only tools (Read, Grep, Glob) on `--add-dir <repo>`. It is the default preset.
+`Provider.tool_loop` gained an optional `workdir` argument (repo root) for providers that
+bring their own file tools; tasks now normalise absolute `code_refs` paths to repo-relative.
+**Why:** User has a Claude Pro subscription and wants to use it. Subscriptions cannot pay
+for direct API calls (the Anthropic SDK always bills a Console account); Claude Code is the
+supported programmatic route and bills whichever account it is logged in with (`/login`).
+**Isolation:** empty temp cwd (the analysed repo's CLAUDE.md/.claude settings are not
+loaded), `--setting-sources ""`, `--strict-mcp-config`, `--permission-mode dontAsk` with
+only read-only tools allowed, `--no-session-persistence`. Not `--bare` (it skips keychain
+reads, which subscription auth on macOS needs).
+**Implies:** Usage counts toward the plan's limits (Pro limits are modest; a large trace can
+use a noticeable share). The job log's first line shows Claude Code's auth source so the
+user can see what is billed. If `ANTHROPIC_API_KEY` is exported, Claude Code uses it instead.
+Probe of the stream-json format: `result.structured_output`, `total_cost_usd`, `num_turns`;
+`claude -p` waits ~3 s for stdin unless it is closed (we always write + close stdin).
+
+## D-009 · 2026-12-08 · Structure nodes show component composition; diagram labels on demand
+**Decision:** `package_graph(..., groups=)` returns per-node `composition` ({component_id: lines});
+`/graph` passes the latest overview's components, and the UI draws each node as a pie.
+`assign_groups` maps modules to components by longest package prefix. The architecture diagram
+lays out top-down and hides edge labels until a component/edge is hovered or selected.
+**Why:** First live SGLang run: components are defined at depth 3+ (`sglang.srt.managers`), so
+the depth-2 node `sglang.srt` (the core, ~80% of code) matched no component and was grey.
+Twelve always-on edge labels shrank the left-to-right diagram until it was unreadable.
+**Implies:** Composition is computed server-side (testable, `tests/test_indexer.py`); the UI no
+longer does prefix matching.
+
+## D-008 · 2026-12-08 · Overview capped at 8 components
+**Decision:** The overview prompt asks for 4–8 components.
+**Why:** Diagram colours use the validated 8-slot categorical palette (dataviz reference
+palette, light + dark); a 9th colour would be generated and not colour-blind safe. Eight is
+also about the most a newcomer can hold in mind.
+**Implies:** If a system genuinely needs more, nest (sub-components) rather than raise the cap.
+
+## D-007 · 2026-12-08 · Results cached on disk; keys never stored
+**Decision:** `Store` persists indexes and generated artifacts as JSON under `./.codeviz-data/`.
+Overviews are keyed per provider+model; walkthroughs/answers per normalised text. API keys
+come from env vars or the UI and live in memory only (UI keeps only non-secret provider
+settings in localStorage).
+**Why:** LLM runs on large repos are slow and costly; re-opening a repo should be instant.
+Comparing providers on the same repo is a useful side effect.
+
+## D-006 · 2026-12-08 · Two provider operations: `structured` and `tool_loop`
+**Decision:** The `Provider` interface exposes exactly two LLM operations. `tool_loop`
+appends a provider-specific "final" tool (`submit_result`) whose schema is the task's
+pydantic model; the loop ends when that tool is called with valid input (invalid input is
+returned to the model as a tool error).
+**Why:** Keeps tasks vendor-neutral and testable; each vendor's native message format stays
+inside its provider class. Validating the final tool input ourselves works even where
+strict schemas aren't supported.
+**Implies:** Anthropic: `beta.messages` with server-side refusal `fallbacks: "default"`
+(first-party API only), `strict: true` on the final tool, cached system prompt, assistant
+content passed back unchanged (keeps thinking blocks valid), all tool results in one user
+message. OpenAI-compatible: `json_schema` response format, degrading to `json_object`
+then prompt-only JSON with a repair retry, because local servers vary in support.
+Schemas are sent with `$defs` inlined (`inline_schema`) for compatibility.
+
+## D-005 · 2026-12-08 · Modular layers with explicit interfaces; living docs
+**Decision:** Split into `sources / indexer / llm / explain / store / jobs / server / web`,
+each with a documented interface (see ARCHITECTURE.md). `server.create_app` takes its
+collaborators as arguments. `FakeProvider` + a fixture repo make the whole stack testable
+offline. Docs (this log, ARCHITECTURE.md, AGENTS.md) are updated with every major change.
+**Why:** User requirement — components must be reusable/replaceable and testable, and a new
+agent must be able to pick up development later.
+
+## D-004 · 2026-12-08 · Explanations first; code only on demand
+**Decision:** Default views are architecture diagram, component cards, sequence-diagram
+flows and prose answers. Code locations appear only as collapsed "code evidence" and open
+in a snippet dialog when clicked. The module dependency graph is a secondary "Structure" tab.
+**Why:** User feedback: "I don't care about reading source code, unless I have a particular
+question on certain implementation."
+**Implies:** Schemas are narrative-oriented (`Interaction.label`, `FlowStep.explanation`);
+the "Ask" tab is the path into implementation detail.
+
+## D-003 · 2026-12-08 · Generic: any repo, several languages, selectable LLM provider
+**Decision:** Accept local paths and git URLs. Python via `ast`; JS/TS, Go, Rust,
+Java/Kotlin, C/C++/CUDA via regex heuristics. Providers: Anthropic native SDK, plus one
+OpenAI-compatible provider with presets (OpenAI, Gemini endpoint, OpenRouter, Ollama,
+self-hosted vLLM/SGLang).
+**Why:** User wants to point the tool at different codebases and choose the provider.
+Regex indexing is "good enough" to group code and give the LLM a map, with zero native
+dependencies; it can be swapped for tree-sitter per language later behind the same interface.
+**Implies:** Test/benchmark/example/docs/third-party dirs are skipped by default
+(`fs.NON_LIB_DIRS`); for Python the largest package(s) (≥15% of the biggest) are chosen
+automatically unless `include` is given.
+
+## D-002 · 2026-12-08 · Static analysis grounds the LLM
+**Decision:** The LLM never sees the raw repo up front. It receives a ranked outline
+(fan-in, classes, size, entry points) plus README and doc-file list, and for traces/questions
+it reads code through read-only, path-confined tools.
+**Why:** Large repos (SGLang ≈ 2.5M lines) don't fit in context; the outline keeps component
+names real (prompt forbids inventing names) and tools let it verify the actual call path.
+
+## D-001 · 2026-12-08 · Local web app; first target SGLang
+**Decision:** Python (FastAPI) backend + plain-JS single page; no build step. SGLang is the
+first real-world test target (`repos/sglang`, shallow clone).
+**Why:** User choice. Plain JS + CDN libs keeps the UI hackable by any agent without a
+toolchain.
+**Context:** inference engines such as vLLM and SGLang (and topics like KV caching) are the
+motivating examples, not a spec.

@@ -1,0 +1,11 @@
+repos/
+.codeviz-data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# desktop app build outputs
+desktop/node_modules/
+desktop/dist/
+desktop/project.json

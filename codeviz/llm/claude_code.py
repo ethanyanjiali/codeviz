@@ -1,0 +1,151 @@
+"""Provider that runs Claude Code headless (`claude -p`), billing whatever account Claude
+Code is logged in with — e.g. a Claude Pro/Max subscription via `/login` (see D-010).
+
+Mapping onto the Provider interface:
+- structured(): `claude -p --json-schema ... --tools ""` → result.structured_output
+- chat():       `claude -p` with Claude Code's built-in read-only tools (Read, Grep, Glob) on
+  `--add-dir <repo>`; the conversation so far is sent as a transcript on stdin and the
+  reply is result.result. The task's own tool specs / run_tool are not used; the system
+  prompt tells the model which tools it actually has.
+
+Isolation: runs in an empty temp cwd (so the analysed repo's CLAUDE.md / .claude settings are
+not loaded), `--setting-sources ""`, `--strict-mcp-config` (no MCP servers),
+`--permission-mode dontAsk` (only the allow-listed read-only tools can run),
+`--no-session-persistence`. Requires the `claude` CLI on PATH.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+
+from .providers import Provider, ProviderConfig, ProviderError, inline_schema
+
+READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
+TIMEOUT_S = 45 * 60
+MODELS = ["default", "opus", "sonnet", "haiku", "fable"]
+
+
+class ClaudeCodeProvider(Provider):
+    def __init__(self, cfg: ProviderConfig):
+        super().__init__(cfg)
+        self.binary = cfg.extra.get("binary") or shutil.which("claude")
+
+    def list_models(self) -> list[str]:
+        if not self.binary:
+            raise ProviderError("Claude Code CLI (`claude`) not found on PATH.")
+        return MODELS
+
+    # ------------------------------------------------------------ public ops
+
+    def structured(self, system, user, schema, emit):
+        cmd = self.command(system, json.dumps(inline_schema(schema)), [], None)
+        result = self._exec(cmd, user, None, emit)
+        if result.get("structured_output") is None:
+            raise ProviderError(f"Claude Code returned no structured result: {str(result.get('result'))[:300]}")
+        try:
+            return schema.model_validate(result["structured_output"])
+        except Exception as e:
+            raise ProviderError(f"Claude Code output did not match {schema.__name__}: {e}") from e
+
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30):
+        if not workdir:
+            raise ProviderError("Claude Code provider needs the repository directory (workdir).")
+        note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use Claude Code's "
+                f"read-only Read, Grep and Glob tools on it. Refer to files by paths RELATIVE to the "
+                f"repository root.")
+        cmd = self.command(system + note, None, READ_ONLY_TOOLS, workdir)
+        result = self._exec(cmd, self.transcript(history), workdir, emit)
+        return str(result.get("result") or "").strip()
+
+    @staticmethod
+    def transcript(history: list[dict]) -> str:
+        """Render the conversation for a single headless turn (the CLI keeps no session)."""
+        if len(history) == 1:
+            return history[0]["content"]
+        turns = "\n\n".join(f"<{m['role']}>\n{m['content']}\n</{m['role']}>" for m in history[:-1])
+        return (f"<conversation_so_far>\n{turns}\n</conversation_so_far>\n\n"
+                f"Reply to the user's new message:\n{history[-1]['content']}")
+
+    # ------------------------------------------------------------ internals
+
+    def command(self, system: str, schema_json: str | None, tools: list[str], workdir: str | None) -> list[str]:
+        cmd = [self.binary, "-p", "--output-format", "stream-json", "--verbose",
+               "--system-prompt", system, "--tools", ",".join(tools),
+               "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",
+               "--no-session-persistence"]
+        if schema_json:
+            cmd += ["--json-schema", schema_json]
+        if tools:
+            cmd += ["--allowedTools", *tools]
+        if workdir:
+            cmd += ["--add-dir", workdir]
+        if self.cfg.model and self.cfg.model != "default":
+            cmd += ["--model", self.cfg.model]
+        if self.cfg.effort:
+            cmd += ["--effort", self.cfg.effort]
+        return cmd
+
+    def _exec(self, cmd: list[str], stdin_text: str, workdir: str | None, emit) -> dict:
+        if not self.binary:
+            raise ProviderError("Claude Code CLI (`claude`) not found on PATH.")
+        with tempfile.TemporaryDirectory(prefix="codeviz-cc-") as cwd:
+            proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, env=os.environ.copy())
+            timer = threading.Timer(TIMEOUT_S, proc.kill)
+            timer.start()
+            try:
+                proc.stdin.write(stdin_text)
+                proc.stdin.close()
+                result = self._consume(proc.stdout, workdir, emit, self)
+                stderr = proc.stderr.read()
+                proc.wait()
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+        if result is None:
+            raise ProviderError(f"Claude Code exited ({proc.returncode}) without a result. "
+                                f"{stderr.strip()[-400:]}")
+        if result.get("is_error"):
+            raise ProviderError(f"Claude Code error ({result.get('subtype')}): "
+                                f"{str(result.get('result') or result.get('api_error_status'))[:400]}")
+        emit(f"Claude Code: {result.get('num_turns')} turns")
+        return result
+
+    @staticmethod
+    def _consume(lines, workdir, emit, owner=None) -> dict | None:
+        """Parse stream-json events: report auth + tool calls as progress, return the result event."""
+        result = None
+        turn = 0
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            if t == "system" and ev.get("subtype") == "init":
+                if owner is not None:
+                    owner.last_model = ev.get("model")
+                emit(f"Claude Code {ev.get('claude_code_version', '')} · model {ev.get('model')} · "
+                     f"auth: {_auth_label(ev.get('apiKeySource'))}")
+            elif t == "assistant":
+                for b in ev.get("message", {}).get("content", []):
+                    if b.get("type") == "tool_use" and b.get("name") != "StructuredOutput":
+                        turn += 1
+                        args = json.dumps(b.get("input", {}))
+                        if workdir:
+                            args = args.replace(workdir.rstrip("/") + "/", "")
+                        emit(f"[{turn}] {b.get('name')}({args[:110]})")
+            elif t == "result":
+                result = ev
+        return result
+
+
+def _auth_label(source) -> str:
+    """Claude Code reports apiKeySource "none" when it runs on a claude.ai subscription login."""
+    return "Claude subscription" if source in (None, "", "none") else f"API key ({source})"
