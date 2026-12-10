@@ -151,3 +151,79 @@ def code_highlights(index: dict, scope: list[str] | None = None, limit: int = 8)
         "central_files": [file_item(m) for m in central[:limit]],
         "symbols": [{k: v for k, v in s.items() if k != "score"} | {"doc": s["doc"][:160]} for s in symbols[:limit * 2]],
     }
+
+
+# ---------------------------------------------------------------- coverage (D-036)
+
+AREA_MIN_SHARE = 0.03          # areas this big must be covered by some part
+
+
+def code_areas(index: dict, scope: set[str] | None = None, max_areas: int = 25) -> list[dict]:
+    """The scope's code split into areas (directories / sub-packages) with their size:
+    [{key, loc, files, share}], biggest first. Starts from top-level groups and keeps splitting the
+    biggest area while it holds more than 40% of the code (so one dominant package such as
+    `sglang` becomes `sglang.srt.managers`, `sglang.srt.layers`, ...)."""
+    mods = [m for n, m in index["modules"].items() if scope is None or n in scope]
+    total = sum(m["loc"] for m in mods) or 1
+
+    def split(ms: list[dict], depth: int) -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        for m in ms:
+            out.setdefault(group_key(m, min(depth, len(m["parts"]))), []).append(m)
+        return out
+
+    # common prefix of the scope first (a dived part's modules share it)
+    depth = 1
+    while depth < 8 and len(split(mods, depth)) == 1 and any(len(m["parts"]) > depth for m in mods):
+        depth += 1
+    areas = [(k, ms, depth) for k, ms in split(mods, depth).items()]
+    for _ in range(12):
+        areas.sort(key=lambda a: -sum(m["loc"] for m in a[1]))
+        key, ms, d = areas[0]
+        if sum(m["loc"] for m in ms) / total <= 0.4 or len(ms) < 2:
+            break
+        nd, kids = d, {key: ms}
+        while len(kids) == 1 and nd < 8 and any(len(m["parts"]) > nd for m in ms):
+            nd += 1
+            kids = split(ms, nd)
+        if len(kids) < 2 or all(len(v) == 1 for v in kids.values()):
+            break                                  # don't split a folder into its single files
+        areas = [(k, v, nd) for k, v in kids.items()] + areas[1:]
+    out = [{"key": k, "loc": sum(m["loc"] for m in ms), "files": len(ms),
+            "share": round(sum(m["loc"] for m in ms) / total, 4)} for k, ms, _ in areas]
+    return sorted(out, key=lambda a: -a["loc"])[:max_areas]
+
+
+def level_coverage(index: dict, parts_packages: list[list[str]], scope: set[str] | None = None) -> dict:
+    """How much of the scope's code the parts' packages cover: {covered (0-1), missing: areas with
+    >= 3% of the code that are less than half covered}."""
+    in_scope = set(index["modules"]) if scope is None else set(scope)
+    covered = set()
+    for pkgs in parts_packages:
+        covered |= modules_in_scope(index, pkgs) & in_scope if pkgs else set()
+    mods = index["modules"]
+    total = sum(mods[n]["loc"] for n in in_scope) or 1
+    got = sum(mods[n]["loc"] for n in covered)
+    missing = []
+    for a in code_areas(index, in_scope):
+        if a["share"] < AREA_MIN_SHARE:
+            continue
+        names = {n for n in in_scope if _in_area(mods[n], a["key"])}
+        area_loc = sum(mods[n]["loc"] for n in names) or 1
+        if sum(mods[n]["loc"] for n in names & covered) / area_loc < 0.5:
+            missing.append({"key": a["key"], "loc": a["loc"], "share": a["share"]})
+    return {"covered": round(got / total, 4), "missing": missing}
+
+
+def _in_area(m: dict, key: str) -> bool:
+    k = key.replace(".", "/")
+    for d in range(1, len(m["parts"]) + 1):
+        if group_key(m, d).replace(".", "/") == k:
+            return True
+    return False
+
+
+def areas_text(index: dict, scope: set[str] | None = None) -> str:
+    rows = [f"- {a['key']}: {a['loc']:,} lines in {a['files']} files ({a['share']:.0%})"
+            for a in code_areas(index, scope) if a["share"] >= 0.01]
+    return "## Code by area (measured; every area of 3% or more must be covered by some part)\n" + "\n".join(rows)

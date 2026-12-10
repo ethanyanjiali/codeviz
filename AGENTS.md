@@ -93,6 +93,9 @@ purge, export/import), cross-machine comparisons from snapshots (built on this M
 agent), read-only command groups for plugins, symlink + MCP-parser fixes. E2E rig for the router:
 `npx electron .` with CODEVIZ_SSH=<wrapper adding -F test config> CODEVIZ_USER_DATA=<scratch> and
 `--remote-debugging-port`, against the user-level test sshd. Next releases: patch bumps (0.9.1…).
+After 0.9.0 (unreleased): D-036 — indexer reads every package / stray .py file in the codebase (and
+nothing outside it); coverage guard (areas in the prompt, one revision round, "covers N%" in the
+pill); diagram versions (Regenerate keeps History) and Refresh code (freshness + re-index/pull).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 
