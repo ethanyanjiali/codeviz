@@ -226,13 +226,15 @@ class Provider:
 
     def chat(self, system: str, history: list[dict], tools: list[dict], run_tool: RunTool,
              emit: Emit, workdir: str | None = None, max_turns: int = 30,
-             capabilities: dict | None = None) -> str:
+             capabilities: dict | None = None, extra_dirs: list[str] | None = None) -> str:
         """history: [{"role": "user"|"assistant", "content": str}], ending with a user message.
         tools: [{"name","description","parameters"}] tools executed via run_tool (the repo tools,
             plus run_command when shell is enabled).
         workdir: repository root, for providers that bring their own file tools (agent CLIs).
         capabilities: {"web", "mcp", "shell"} the user enabled for this chat (D-026); providers
-            use what they support and ignore the rest. Diagram generation never passes any."""
+            use what they support and ignore the rest. Diagram generation never passes any.
+        extra_dirs: other codebases' roots in a comparison chat (D-034), for providers with their
+            own file tools; API providers read them through `tools` (repo-tagged) instead."""
         raise NotImplementedError
 
 
@@ -301,7 +303,7 @@ class AnthropicProvider(Provider):
                  {"type": "web_fetch_20260318", "name": "web_fetch"}]
     MAX_PAUSES = 8
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
         api_tools = [{"name": t["name"], "description": t["description"],
                       "input_schema": t["parameters"]} for t in tools]
         if caps(capabilities)["web"]:
@@ -416,7 +418,7 @@ class OpenAICompatProvider(Provider):
                     text = resp.choices[0].message.content or ""
         raise ProviderError(f"Could not get valid structured output: {last_err}")
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
         api_tools = [{"type": "function", "function": {
             "name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
             for t in tools]

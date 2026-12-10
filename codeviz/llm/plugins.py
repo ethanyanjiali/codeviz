@@ -20,6 +20,10 @@ Plugins live in a plugins folder (default `<CODEVIZ_HOME>/plugins`, plus any pat
    servers named in `capabilities.mcp_servers` (absent = all its servers), and answers
        mcp_servers: {"protocol", "op": "mcp_servers"} -> {"ok": true, "servers": [{"name", "status"}]}
    so the user can see and pick them. Without it, MCP is off whenever the user picked servers.
+   Also 1.2 (D-035): `"command_groups": [{"id", "label", "commands": ["tool search", ...]}]` declares
+   named read-only command groups (e.g. a CLI that searches internal docs). Approved groups reach
+   chat requests as `capabilities.command_groups` (ids) + `capabilities.commands` (prefixes); the
+   plugin must let its agent run only those (e.g. `Bash(<prefix>:*)` rules). Separate from shell.
        errors:     {"ok": false, "error": "..."} or a non-zero exit (stderr tail is shown)
    Each stderr line is streamed to the UI as progress. Chat agents must read the code in
    `workdir` themselves, read-only (as Claude Code / Codex-style CLIs do).
@@ -36,6 +40,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -64,11 +69,12 @@ class PluginInfo:
     protocol: str = PROTOCOL
     capabilities: list[str] = field(default_factory=list)   # chat agent capabilities it supports
     mcp_allowlist: bool = False     # 1.2: honours capabilities.mcp_servers and answers op "mcp_servers"
+    command_groups: list[dict] = field(default_factory=list)   # 1.2: [{id, label, commands}] (D-035)
 
     def preset(self) -> dict:
         return {"id": f"plugin:{self.id}", "label": f"{self.label} (plugin)", "kind": "plugin",
                 "plugin": self.id, "base_url": None, "api_key_env": None, "capabilities": list(self.capabilities),
-                "mcp_allowlist": self.mcp_allowlist,
+                "mcp_allowlist": self.mcp_allowlist, "command_groups": list(self.command_groups),
                 "model": self.models[0] if self.models else "default", "effort": "",
                 "key_optional": True, "note": self.note or f"{self.type} plugin · {self.path}"}
 
@@ -123,9 +129,23 @@ def _load_command(path: Path) -> PluginInfo:
                           models=list(m.get("models") or ["default"]), note=m.get("note", ""),
                           command=cmd, env=dict(m.get("env") or {}), protocol=proto,
                           capabilities=_declared_caps(m) if proto != PROTOCOL else [],
-                          mcp_allowlist=bool(m.get("mcp_allowlist")) and proto == "codeviz-provider/1.2")
+                          mcp_allowlist=bool(m.get("mcp_allowlist")) and proto == "codeviz-provider/1.2",
+                          command_groups=_command_groups(m) if proto == "codeviz-provider/1.2" else [])
     except Exception as e:
         return PluginInfo(id=pid, label=pid, type="command", path=str(path), error=f"{type(e).__name__}: {e}")
+
+
+def _command_groups(m: dict) -> list[dict]:
+    """Validated `command_groups` from a manifest (bad entries are dropped)."""
+    out = []
+    for g in m.get("command_groups") or []:
+        if not isinstance(g, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", str(g.get("id", ""))):
+            continue
+        cmds = [c.strip() for c in g.get("commands") or [] if isinstance(c, str) and c.strip()
+                and not re.search(r"[;&|`$<>\n]", c)]
+        if cmds:
+            out.append({"id": g["id"], "label": str(g.get("label") or g["id"])[:60], "commands": cmds[:20]})
+    return out[:10]
 
 
 def _declared_caps(m: dict) -> list[str]:
@@ -176,14 +196,15 @@ def _adapt_chat(provider: Provider, info: PluginInfo) -> None:
     orig = provider.chat
     takes_caps = "capabilities" in inspect.signature(orig).parameters
 
-    def chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
+        extra = {"extra_dirs": extra_dirs} if extra_dirs and "extra_dirs" in inspect.signature(orig).parameters else {}
         if not takes_caps:
-            return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns)
+            return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns, **extra)
         allowed = caps({k: v for k, v in caps(capabilities).items() if k in info.capabilities})
         if allowed["mcp"] and mcp_allowlist(capabilities) is not None:
             allowed["mcp_servers"] = mcp_allowlist(capabilities)
         return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns,
-                    capabilities=allowed)
+                    capabilities=allowed, **extra)
     provider.chat = chat
 
 
@@ -205,13 +226,21 @@ class CommandProvider(Provider):
         except Exception as e:
             raise ProviderError(f"Plugin '{self.info.id}' output did not match {schema.__name__}: {e}") from e
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
         req = {"op": "chat", "system": system, "workdir": workdir,
                "messages": [{"role": m["role"], "content": m["content"]} for m in history]}
+        if extra_dirs:                                   # compared codebases (D-034); optional to honour
+            req["workdirs"] = [workdir, *extra_dirs]
         if self.info.protocol != PROTOCOL:               # 1.1+: only what the plugin declared
             req["capabilities"] = caps({k: v for k, v in caps(capabilities).items() if k in self.info.capabilities})
             if req["capabilities"]["mcp"] and self.info.mcp_allowlist and mcp_allowlist(capabilities) is not None:
                 req["capabilities"]["mcp_servers"] = mcp_allowlist(capabilities)      # 1.2
+            groups = [g for g in (capabilities or {}).get("command_groups") or []
+                      if any(d["id"] == g for d in self.info.command_groups)]
+            if groups:                                                                  # 1.2 (D-035)
+                req["capabilities"]["command_groups"] = groups
+                req["capabilities"]["commands"] = [c for d in self.info.command_groups if d["id"] in groups
+                                                   for c in d["commands"]]
         out = self._run(req, emit)
         if not isinstance(out.get("text"), str):
             raise ProviderError(f"Plugin '{self.info.id}' returned no 'text' for chat")

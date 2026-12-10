@@ -80,7 +80,11 @@ over HTTP, use the URL scheme (it reuses the running instance).
 
 ## 4. Web deep links
 
-The UI itself understands `#open=<source>[&path=][&sel=]`, `#repo=<id>[&path=][&sel=][&view=chat]`
+The UI itself understands `#open=<source>[&path=][&sel=]`, `#repo=<id>[&path=][&sel=][&view=chat]`,
+`#compare=[<conn id>/]<comparison id>[&row=<row id>][&view=chat]`; with dev boxes (D-035)
+`#repo=<conn id>/<repo id>` and `#open=<source>&backend=<conn id>`. The URL scheme and CLI take a
+`backend` (`codeviz://open?source=…&backend=<host, name or connection id>`, `--backend`) to open a
+folder on a connected dev box; the app connects first if needed.
 and `#settings=<codebases|model|plugins|appearance>`
 — useful when embedding or linking to the browser version.
 

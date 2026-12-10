@@ -40,6 +40,7 @@ const ICON_PATHS = {
   interface: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  compare: '<rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -69,11 +70,27 @@ const state = {
   chatBusy: {},            // chat path -> true while a reply is pending ("" = repo-wide chat)
   repoPanel: false,        // panel shows the whole repo (Ask) instead of a selected part
   mode: "diagram",         // "diagram" | "code" (top-bar toggle)
+  // One window, several machines (D-035): "local" = this Mac's backend, else a connection id.
+  backend: "local",        // machine of the selected codebase (repo calls go there)
+  mbackend: "local",       // machine whose Model / Chat agent settings are loaded (state.provider/presets)
+  backends: [],            // [{id, label, kind, state, host, roots, providers, ...}] from the desktop app
+  presetsBy: {},           // machine -> presets
 };
 
+// In the desktop app the page loads from codeviz-app://app and main routes /b/<id>/... to a dev box
+// (D-035). In a browser, or a box's own window, there is only one backend.
+const ROUTED = location.protocol === "codeviz-app:";
+const bOf = (id) => state.backends.find((b) => b.id === id);
+const bLabel = (id) => (id === "local" ? (state.conn?.mode === "remote" ? state.conn.host : "This Mac") : (bOf(id)?.label || id));
+const provKey = (b) => (b === "local" ? "codeviz.provider" : `codeviz.provider.${b}`);
+const capsKey = (b) => (b === "local" ? "codeviz.agentCaps" : `codeviz.agentCaps.${b}`);
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined });
+  const b = opts.backend ?? state.backend;
+  const url = ROUTED && b && b !== "local" ? `/b/${b}${path}` : path;
+  const { backend: _b, ...rest } = opts;
+  const r = await fetch(url, { headers: { "Content-Type": "application/json" }, ...rest,
+    body: rest.body ? JSON.stringify(rest.body) : undefined });
   if (!r.ok) {
     let msg = r.statusText, info = null;
     try { const j = await r.json(); msg = j.detail || msg; info = j.error_info || null; } catch {}
@@ -82,7 +99,7 @@ async function api(path, opts = {}) {
   return r.json();
 }
 
-async function waitJob(job, onLog = () => {}) {
+async function waitJob(job, onLog = () => {}, backend = null) {
   if (job.cached) return job.result;
   let j = job;
   for (;;) {
@@ -91,7 +108,7 @@ async function waitJob(job, onLog = () => {}) {
     if (j.status === "error") { const e = new Error(j.error || "Job failed"); e.info = j.error_info; e.log = j.log; throw e; }
     if (j.status === "cancelled") { const e = new Error("Cancelled"); e.cancelled = true; throw e; }
     await sleep(900);
-    try { j = await api(`/api/jobs/${job.id}`); }
+    try { j = await api(`/api/jobs/${job.id}`, backend ? { backend } : {}); }
     catch (e) {
       // 404: the backend restarted and in-memory jobs are gone (saved results stay). Anything else
       // (tunnel drop, sleep): keep polling — the desktop app reconnects (D-030).
@@ -106,9 +123,26 @@ async function waitJob(job, onLog = () => {}) {
 }
 
 /* ------------------------------------------------------------ provider */
-function providerBody() {
-  // Remote connections never receive keys typed on the Mac (D-030); the dev box uses its own env.
-  return { ...state.provider, api_key: state.conn?.mode === "remote" ? null : (state.apiKey || null) };
+function providerBody() { return providerBodyFor(state.mbackend); }
+// The provider chosen for machine `b` (D-035: per machine). Dev boxes never receive keys typed on
+// the Mac (D-030); they use their own environment.
+function providerBodyFor(b) {
+  let pv = b === state.mbackend ? state.provider : null;
+  if (!pv) { try { pv = JSON.parse(localStorage.getItem(provKey(b)) || "null"); } catch { pv = null; } }
+  if (!pv) {
+    const p = (state.presetsBy[b] || [])[0];
+    pv = p ? { preset: p.id, kind: p.kind, model: p.model || "", base_url: p.base_url || null, api_key_env: p.api_key_env || null,
+      effort: p.effort || null, plugin: p.plugin || null } : { kind: "none", model: "" };
+  }
+  const remoteBox = b !== "local" || state.conn?.mode === "remote";
+  return { ...pv, api_key: remoteBox ? null : (state.apiKey || null) };
+}
+
+// Load machine `b`'s Model / Chat agent settings into the form and state.provider (D-035).
+async function useMachine(b) {
+  state.mbackend = b;
+  try { state.provider = JSON.parse(localStorage.getItem(provKey(b)) || "null"); } catch { state.provider = null; }
+  await loadPresets(!state.presetsBy[b]);
 }
 
 /* Settings → Connections (desktop app, local window only; D-030). The list lives on the Mac. */
@@ -117,32 +151,73 @@ const CN_PROVIDERS = [["claude_code", "Claude Code CLI"], ["codex_cli", "Codex C
 const cnProgress = {};                       // id -> last progress line
 const cnBusy = {};
 
+const CN_STATE = { connected: "Connected", connecting: "Connecting…", reconnecting: "Reconnecting…", "signed-out": "Signed out", offline: "Not connected" };
+const cnAllows = {};                          // id -> what the box enforces right now (/api/connection)
+
 async function renderConnections() {
-  const api_ = window.codevizDesktop?.connections;
-  if (!api_) return;
-  const list = await api_.list();
-  $("#cnList").innerHTML = list.length ? list.map((c) => `
-    <div class="store-card cn-item" data-id="${esc(c.id)}">
+  const d = window.codevizDesktop;
+  if (!d?.connections) return;
+  const list = d.backends ? (await d.backends.list()).filter((b) => b.kind === "remote") : await d.connections.list();
+  $("#cnList").innerHTML = list.length ? list.map((c) => {
+    const st = c.state || (c.open ? "connected" : "offline"), live = st === "connected", busy = st === "connecting" || st === "reconnecting";
+    const main = live ? `<button class="btn sm" data-act="disconnect">Disconnect</button>`
+      : `<button class="btn primary sm" data-act="connect"${busy ? " disabled" : ""}>${busy ? CN_STATE[st] : st === "signed-out" ? "Sign in again" : "Connect"}</button>`;
+    const allows = cnAllows[c.id];
+    return `<div class="store-card cn-item" data-id="${esc(c.id)}">
       <div class="cn-top"><i class="ic" data-ic="server"></i><b>${esc(c.name || c.host)}</b>
-        <span class="cl-meta">${esc(c.host)}</span>${c.open ? `<span class="badge">open</span>` : ""}</div>
+        <span class="cl-meta">${esc(c.host)}</span><span class="cn-state st-${esc(st)}"><span class="host-dot st-${esc(st)}"></span>${esc(CN_STATE[st] || st)}</span>
+        ${c.last_connected ? `<span class="cl-meta cn-last">last connected ${ago(Date.parse(c.last_connected) / 1000)}</span>` : ""}</div>
       <div class="cn-meta">${c.roots.map((r) => `<code>${esc(r)}</code>`).join(" ")}
-        · ${c.providers.length ? esc(c.providers.join(", ")) : "browse only"}${c.caps.length ? ` · chat: ${esc(c.caps.join(", "))}` : ""}${c.caps.includes("mcp") && c.mcp_servers?.length ? ` (${esc(c.mcp_servers.join(", "))})` : ""}</div>
-      <div class="cn-status muted">${esc(cnProgress[c.id] || "")}</div>
-      <div class="store-actions"><button class="btn primary sm" data-act="open"${cnBusy[c.id] ? " disabled" : ""}>${c.open ? "Show window" : cnBusy[c.id] ? "Connecting…" : "Connect"}</button>
-        <button class="btn sm" data-act="edit">Edit</button><button class="btn sm ghost" data-act="remove">Remove</button></div>
+        · ${c.providers.length ? esc(c.providers.join(", ")) : "browse only"}${c.caps.length ? ` · chat: ${esc(c.caps.join(", "))}` : ""}${c.caps.includes("mcp") && c.mcp_servers?.length ? ` (${esc(c.mcp_servers.join(", "))})` : ""}${c.command_groups?.length ? ` · commands: ${esc(c.command_groups.join(", "))}` : ""}</div>
+      ${live && allows ? `<div class="cn-allows">The box allows now: ${allows.roots.map((r) => `<code>${esc(r)}</code>`).join(" ")} · ${esc(allows.providers.join(", ") || "browse only")}</div>` : ""}
+      ${c.error && !live ? `<div class="cn-status err-line">${esc(c.error.title)}${c.error.hint ? ` — ${esc(c.error.hint)}` : ""}</div>` : ""}
+      <div class="cn-status muted">${esc(cnProgress[c.id] && (busy || !live) ? cnProgress[c.id] : "")}</div>
+      <div class="store-actions">${main}
+        <button class="btn sm ghost" data-act="window" title="Open this box in its own window">Own window</button>
+        <button class="btn sm ghost" data-act="edit">Edit</button><button class="btn sm ghost" data-act="dup">Duplicate</button>
+        <button class="btn sm ghost" data-act="remove">Remove</button></div>
       <div class="cn-err"></div>
-    </div>`).join("") : `<div class="muted pad">No dev boxes yet.</div>`;
+    </div>`;
+  }).join("") : `<div class="muted pad">No dev boxes yet.</div>`;
   hydrateIcons($("#cnList"));
   $$("#cnList .cn-item").forEach((el) => {
     const c = list.find((x) => x.id === el.dataset.id);
-    $("[data-act=open]", el).onclick = () => connectRemote(c, el);
+    const fail = (e) => renderError($(".cn-err", el), connErr(e));
+    $("[data-act=connect]", el)?.addEventListener("click", async (ev) => {
+      ev.target.disabled = true; $(".cn-err", el).innerHTML = "";
+      try { await d.backends.connect(c.id); } catch (e) { renderConnections().then(() => fail(e)); }
+    });
+    $("[data-act=disconnect]", el)?.addEventListener("click", () => d.backends.disconnect(c.id));
+    $("[data-act=window]", el).onclick = () => connectRemote(c, el);
     $("[data-act=edit]", el).onclick = () => fillConnForm(c);
-    $("[data-act=remove]", el).onclick = async () => {
-      if (!confirm(`Remove ${c.name || c.host}? Codeviz on the box and its data stay there (~/.codeviz).`)) return;
-      await api_.remove(c.id); renderConnections();
-    };
+    $("[data-act=dup]", el).onclick = () => fillConnForm({ ...c, id: "", host: "", name: c.name ? `${c.name} (copy)` : "", copy: true });
+    $("[data-act=remove]", el).onclick = () => removeConnection(c, el);
+    if ((c.state === "connected") && !cnAllows[c.id]) {
+      api("/api/connection", { backend: c.id }).then((r) => { cnAllows[c.id] = r; renderConnections(); }).catch(() => {});
+    }
   });
   if (!$("#cnProvs").children.length) fillConnForm(null);
+}
+
+async function removeConnection(c, el) {
+  const box = $(".cn-err", el);
+  box.className = "cn-confirm";
+  box.innerHTML = `<div><b>Remove ${esc(c.name || c.host)}?</b> Its tunnel and shared sign-in close and this Mac forgets it.</div>
+    <label class="cn-purge"><input type="checkbox"> Also stop Codeviz on the box and delete <code>~/.codeviz</code> there
+      (its diagrams, chats and copied codebases). Connects first if needed.</label>
+    <div class="store-actions"><button class="btn sm primary" data-x="yes">Remove</button><button class="btn sm ghost" data-x="no">Cancel</button></div>`;
+  $("[data-x=no]", box).onclick = () => { box.className = "cn-err"; box.innerHTML = ""; };
+  $("[data-x=yes]", box).onclick = async (ev) => {
+    const purge = $("input", box).checked;
+    if (purge && !confirm(`Delete ~/.codeviz on ${c.host}? Diagrams and chats there can't be recovered.`)) return;
+    ev.target.disabled = true; ev.target.textContent = purge ? "Cleaning up…" : "Removing…";
+    try {
+      await window.codevizDesktop.connections.remove(c.id, { purge });
+      delete cnAllows[c.id];
+      if (state.backend === c.id) { state.backend = "local"; await useMachine("local"); }
+      await loadBackends(); await loadRepos(); renderConnections();
+    } catch (e) { renderError(box, connErr(e)); }
+  };
 }
 
 function connErr(e) {
@@ -169,13 +244,17 @@ function fillConnForm(c) {
   $("#cnRoots").value = (c?.roots || []).join("\n"); $("#cnPython").value = c?.python || "";
   const known = CN_PROVIDERS.map(([id]) => id);
   $("#cnProvs").innerHTML = CN_PROVIDERS.map(([id, label]) =>
-    `<label><input type="checkbox" data-prov="${id}"${c?.providers.includes(id) ? " checked" : ""}> ${esc(label)}</label>`).join("");
+    `<label><input type="checkbox" data-prov="${id}"${c?.providers?.includes(id) ? " checked" : ""}> ${esc(label)}</label>`).join("");
   $("#cnProvExtra").value = (c?.providers || []).filter((p) => !known.includes(p)).join(", ");
-  $$("#cnForm [data-ccap]").forEach((b) => { b.checked = !!c?.caps.includes(b.dataset.ccap); });
+  $$("#cnForm [data-ccap]").forEach((b) => { b.checked = !!c?.caps?.includes(b.dataset.ccap); });
   $("#cnMcp").value = (c?.mcp_servers || []).join(", ");
-  $("#cnFormTitle").textContent = c ? `Edit ${c.name || c.host}` : "Add a dev box";
-  $("#cnSave").textContent = c ? "Save changes" : "Save";
+  $("#cnCmds").value = (c?.command_groups || []).join(", ");
+  const editing = c && !c.copy;
+  $("#cnFormTitle").textContent = editing ? `Edit ${c.name || c.host}` : c?.copy ? "New dev box (copied settings — pick its SSH host)" : "Add a dev box";
+  $("#cnSave").textContent = editing ? "Save changes" : "Save";
   $("#cnCancel").classList.toggle("hidden", !c);
+  if (c) $("#cnForm").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  if (c?.copy) $("#cnHost").focus();
   $("#cnErr").innerHTML = "";
 }
 
@@ -188,6 +267,18 @@ function wireConnections() {
     if (el) el.textContent = line;
   });
   $("#cnCancel").onclick = () => fillConnForm(null);
+  $("#cnExport").onclick = async () => {
+    try { const r = await window.codevizDesktop.connections.exportAll(); if (r) toast(`Exported ${r.count} connection${r.count === 1 ? "" : "s"} (no secrets) to ${r.path}`); }
+    catch (e) { toast(connErr(e).message); }
+  };
+  $("#cnImport").onclick = async () => {
+    try {
+      const r = await window.codevizDesktop.connections.importAll();
+      if (!r) return;
+      await loadBackends(); renderConnections();
+      toast(`Imported ${r.added.length}${r.skipped.length ? `; skipped ${r.skipped.join("; ")}` : ""}`);
+    } catch (e) { toast(connErr(e).message); }
+  };
   $("#cnForm").onsubmit = async (e) => {
     e.preventDefault();
     const providers = [...$$("#cnProvs input:checked").map((b) => b.dataset.prov),
@@ -195,8 +286,14 @@ function wireConnections() {
     const conn = { id: $("#cnId").value || undefined, host: $("#cnHost").value, name: $("#cnName").value,
       roots: $("#cnRoots").value.split("\n"), providers, python: $("#cnPython").value,
       caps: $$("#cnForm [data-ccap]").filter((b) => b.checked).map((b) => b.dataset.ccap),
-      mcp_servers: $("#cnMcp").value.split(",").map((s) => s.trim()).filter(Boolean) };
-    try { await window.codevizDesktop.connections.save(conn); fillConnForm(null); renderConnections(); }
+      mcp_servers: $("#cnMcp").value.split(",").map((s) => s.trim()).filter(Boolean),
+      command_groups: $("#cnCmds").value.split(",").map((s) => s.trim()).filter(Boolean) };
+    try {
+      const r = await window.codevizDesktop.connections.save(conn);
+      delete cnAllows[r.id];
+      fillConnForm(null); await loadBackends(); renderConnections();
+      if (r.restarted) toast(`Restarting Codeviz on ${r.name || r.host} with the new settings…`);
+    }
     catch (err) { renderError($("#cnErr"), connErr(err)); }
   };
 }
@@ -238,11 +335,31 @@ async function loadConnection() {
   ["#addInput", "#heroInput"].forEach((s) => { const el = $(s); if (el) el.placeholder = hint; });
 }
 
-async function loadPresets() {
-  state.presets = await api("/api/presets");
+async function loadPresets(refetch = true) {
+  const b = state.mbackend;
+  if (refetch || !state.presetsBy[b]) {
+    try { state.presetsBy[b] = await api("/api/presets", { backend: b }); } catch { state.presetsBy[b] = state.presetsBy[b] || []; }
+  }
+  state.presets = state.presetsBy[b];
   $("#pvPreset").innerHTML = state.presets.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("");
+  syncMachineSelect();
+  if (!state.presets.length) {                     // a dev box with no approved provider: browse only
+    state.provider = null;
+    $("#modelName").textContent = `${b === "local" ? "" : `${bLabel(b)} · `}Browse only`;
+    $("#pvNote").textContent = `No AI provider is approved for ${bLabel(b)}, so its codebases are browse-only. Approve one in Settings → Connections.`;
+    return;
+  }
   if (!state.provider || !state.presets.some((p) => p.id === state.provider.preset)) applyPreset(state.presets[0].id);
   syncProviderForm();
+}
+
+// Settings → Model: which machine's settings are shown (only when there is more than one).
+function syncMachineSelect() {
+  const sel = $("#pvMachine"); if (!sel) return;
+  const machines = state.backends.filter((x) => x.state === "connected");
+  $("#pvMachineRow").classList.toggle("hidden", machines.length < 2);
+  sel.innerHTML = machines.map((x) => `<option value="${esc(x.id)}">${esc(bLabel(x.id))}</option>`).join("");
+  sel.value = state.mbackend;
 }
 
 function applyPreset(id) {
@@ -263,21 +380,22 @@ function syncProviderForm() {
   $("#pvKeyRow").classList.toggle("hidden", !!p?.cli || pv.kind === "plugin");
   $("#pvNote").textContent = p?.note || (p?.api_key_env ? `Key from $${p.api_key_env}${p.key_present ? " (found)" : " (not set)"}` : "");
   const short = p?.short || (pv.kind === "anthropic" ? "Claude API" : (p?.label || pv.plugin || pv.kind).split(" (")[0]);
-  $("#modelName").textContent = pv.model && pv.model !== "default" ? `${short} · ${pv.model}` : short;
+  const host = state.mbackend === "local" ? "" : `${bLabel(state.mbackend)} · `;
+  $("#modelName").textContent = host + (pv.model && pv.model !== "default" ? `${short} · ${pv.model}` : short);
   syncCaps();
-  api("/api/models", { method: "POST", body: { ...providerBody(), model: pv.model || "-" } })
+  api("/api/models", { method: "POST", backend: state.mbackend, body: { ...providerBody(), model: pv.model || "-" } })
     .then((r) => { $("#pvModels").innerHTML = r.models.map((m) => `<option value="${esc(m)}">`).join(""); })
     .catch(() => { $("#pvModels").innerHTML = ""; });
 }
 
-function saveProvider() { localStorage.setItem("codeviz.provider", JSON.stringify(state.provider)); }
+function saveProvider() { localStorage.setItem(provKey(state.mbackend), JSON.stringify(state.provider)); }
 
 /* Chat agent capabilities (D-026). Stored per browser; older installs have none saved -> defaults. */
 const CAP_DEFAULTS = { web: true, mcp: true, shell: false };
 const CAP_NAMES = { web: "Web", mcp: "MCP servers", shell: "Shell" };
 function agentCaps() {
   let saved = {};
-  try { saved = JSON.parse(localStorage.getItem("codeviz.agentCaps") || "{}") || {}; } catch { /* corrupt: defaults */ }
+  try { saved = JSON.parse(localStorage.getItem(capsKey(state.mbackend)) || "{}") || {}; } catch { /* corrupt: defaults */ }
   return { ...CAP_DEFAULTS, ...saved };
 }
 const currentPreset = () => state.presets.find((x) => x.id === state.provider?.preset);
@@ -286,6 +404,9 @@ function chatCaps() {          // what we send: enabled AND supported by the cur
   const c = agentCaps(), s = supportedCaps();
   const out = Object.fromEntries(["web", "mcp", "shell"].map((k) => [k, !!c[k] && s.has(k)]));
   if (out.mcp && Array.isArray(c.mcp_servers)) out.mcp_servers = c.mcp_servers;   // D-032; absent = all
+  const groups = new Set((currentPreset()?.command_groups || []).map((g) => g.id));
+  const picked = (c.command_groups || []).filter((g) => groups.has(g));            // D-035
+  if (picked.length) out.command_groups = picked;
   return out;
 }
 
@@ -302,7 +423,7 @@ async function loadMcpServers(refresh = false) {
   $("#mcpMode").value = Array.isArray(c.mcp_servers) ? "some" : "all";
   $("#mcpList").innerHTML = `<span class="muted">Asking ${esc(currentPreset()?.label?.split(" (")[0] || "the provider")} for its MCP servers…</span>`;
   $("#mcpNote").textContent = "";
-  try { mcpInfo = await api("/api/mcp-servers", { method: "POST", body: { provider: providerBody(), refresh } }); }
+  try { mcpInfo = await api("/api/mcp-servers", { method: "POST", backend: state.mbackend, body: { provider: providerBody(), refresh } }); }
   catch (e) { mcpInfo = null; $("#mcpList").innerHTML = `<span class="muted">Couldn't list MCP servers: ${esc(e.message)}</span>`; return; }
   renderMcpServers();
 }
@@ -326,7 +447,7 @@ function renderMcpServers() {
   $$("#mcpList input[data-mcp]").forEach((b) => b.onchange = () => {
     const cc = agentCaps();
     cc.mcp_servers = $$("#mcpList input[data-mcp]:checked").map((x) => x.dataset.mcp);
-    localStorage.setItem("codeviz.agentCaps", JSON.stringify(cc));
+    localStorage.setItem(capsKey(state.mbackend), JSON.stringify(cc));
   });
 }
 function wireMcpPick() {
@@ -334,7 +455,7 @@ function wireMcpPick() {
     const c = agentCaps();
     // "some" starts with nothing picked: the user opts servers in one by one.
     c.mcp_servers = $("#mcpMode").value === "all" ? null : [];
-    localStorage.setItem("codeviz.agentCaps", JSON.stringify(c));
+    localStorage.setItem(capsKey(state.mbackend), JSON.stringify(c));
     renderMcpServers();
   };
   $("#mcpRefresh").onclick = () => loadMcpServers(true);
@@ -351,6 +472,27 @@ function syncCaps() {
   const who = currentPreset()?.label?.split(" (")[0] || "This provider";
   $("#capNote").textContent = missing.length ? `${who} doesn't support: ${missing.map((k) => CAP_NAMES[k]).join(", ")}.` : "";
   loadMcpServers();
+  renderCommandGroups();
+}
+
+// Read-only command groups a plugin declares (D-035), e.g. a CLI that searches internal docs.
+// Separate from Shell; on a dev box the connection must allow a group too.
+function renderCommandGroups() {
+  const box = $("#cmdGroups"), groups = currentPreset()?.command_groups || [];
+  box.classList.toggle("hidden", !groups.length);
+  if (!groups.length) return;
+  const c = agentCaps(), on = new Set(c.command_groups || []);
+  const ceiling = state.mbackend !== "local" ? (bOf(state.mbackend)?.command_groups || []) : null;
+  $("#cmdGroupList").innerHTML = groups.map((g) => {
+    const blocked = ceiling && !ceiling.includes(g.id);
+    return `<label class="mcp-srv${blocked ? " off" : ""}"><input type="checkbox" data-grp="${esc(g.id)}"${on.has(g.id) && !blocked ? " checked" : ""}${blocked ? " disabled" : ""}>
+      <span>${esc(g.label)}</span><small>${esc(blocked ? `not allowed on ${bLabel(state.mbackend)}` : g.commands.join(" · "))}</small></label>`;
+  }).join("");
+  $$("#cmdGroupList input[data-grp]").forEach((i) => i.onchange = () => {
+    const cc = agentCaps();
+    cc.command_groups = $$("#cmdGroupList input[data-grp]:checked").map((x) => x.dataset.grp);
+    localStorage.setItem(capsKey(state.mbackend), JSON.stringify(cc));
+  });
 }
 const SHELL_WARNING = "Let the chat agent run any shell command?\n\nWeb pages, internal docs and the repository's own " +
   "files can contain instructions aimed at AI agents. With Shell (plus Web or MCP) on, a malicious page or repo " +
@@ -364,7 +506,7 @@ function wireCaps() {
       localStorage.setItem("codeviz.shellConfirmed", "1");
     }
     c[i.dataset.cap] = i.checked;
-    localStorage.setItem("codeviz.agentCaps", JSON.stringify(c));
+    localStorage.setItem(capsKey(state.mbackend), JSON.stringify(c));
     if (i.dataset.cap === "mcp") loadMcpServers();
   });
   wireMcpPick();
@@ -372,14 +514,98 @@ function wireCaps() {
 
 /* ------------------------------------------------------------ repos */
 async function loadRepos() {
-  state.repos = await api("/api/repos");
-  $("#repoList").innerHTML = state.repos.map((r) =>
-    `<div class="pop-item${state.repo?.id === r.id ? " cur" : ""}" data-id="${esc(r.id)}">
-      <span>${esc(r.repo_name)}</span><small>${r.stats.modules.toLocaleString()} files</small></div>`).join("")
-    || `<div class="note" style="margin:0 4px 6px">No codebases yet.</div>`;
-  $$("#repoList .pop-item").forEach((el) => el.onclick = () => { closePopovers(); selectRepo(el.dataset.id); });
-  $("#heroRecent").innerHTML = state.repos.slice(0, 5).map((r) => `<button data-id="${esc(r.id)}">${esc(r.repo_name)}</button>`).join("");
-  $$("#heroRecent button").forEach((b) => b.onclick = () => selectRepo(b.dataset.id));
+  const live = state.backends.length ? state.backends.filter((b) => b.state === "connected") : [{ id: "local" }];
+  const lists = await Promise.all(live.map(async (b) => {
+    try { return (await api("/api/repos", { backend: b.id })).map((r) => ({ ...r, backend: b.id })); } catch { return []; }
+  }));
+  state.repos = lists.flat();
+  const multi = state.backends.length > 1;
+  const item = (r) => `<div class="pop-item${state.repo?.id === r.id && state.backend === r.backend ? " cur" : ""}" data-id="${esc(r.id)}" data-b="${esc(r.backend)}">
+      <span>${esc(r.repo_name)}</span><small>${r.stats.modules.toLocaleString()} files</small></div>`;
+  let html = "";
+  if (!multi) html = state.repos.map(item).join("");
+  else for (const b of state.backends) {
+    const mine = state.repos.filter((r) => r.backend === b.id);
+    const action = b.kind === "local" ? "" : b.state === "connected" ? ""
+      : b.state === "connecting" || b.state === "reconnecting" ? `<span class="host-state">${b.state === "connecting" ? "Connecting…" : "Reconnecting…"}</span>`
+      : `<button class="btn sm ghost host-act" data-connect="${esc(b.id)}">${b.state === "signed-out" ? "Sign in again" : "Connect"}</button>`;
+    html += `<div class="pop-host"><span class="host-dot st-${esc(b.state)}"></span><span class="host-name">${esc(bLabel(b.id))}</span>${action}</div>`
+      + (mine.length ? mine.map(item).join("") : b.state === "connected" ? `<div class="pop-empty">No codebases yet.</div>` : "");
+  }
+  $("#repoList").innerHTML = html || `<div class="note" style="margin:0 4px 6px">No codebases yet.</div>`;
+  $$("#repoList .pop-item").forEach((el) => el.onclick = () => { closePopovers(); selectRepo(el.dataset.id, "", null, el.dataset.b); });
+  $$("#repoList [data-connect]").forEach((btn) => btn.onclick = (e) => { e.stopPropagation(); connectMachine(btn.dataset.connect, btn); });
+  $("#heroRecent").innerHTML = state.repos.slice(0, 5).map((r) => `<button data-id="${esc(r.id)}" data-b="${esc(r.backend)}">${esc(r.repo_name)}${r.backend !== "local" ? ` <small>${esc(bLabel(r.backend))}</small>` : ""}</button>`).join("");
+  $$("#heroRecent button").forEach((b) => b.onclick = () => selectRepo(b.dataset.id, "", null, b.dataset.b));
+  syncWhere();
+}
+
+/* ---- machines (D-035) */
+async function loadBackends() {
+  const d = window.codevizDesktop?.backends;
+  let list = [];
+  if (ROUTED && d) { try { list = await d.list(); } catch { list = []; } }
+  state.backends = list.length ? list : [{ id: "local", label: "This Mac", kind: "local", state: "connected" }];
+}
+
+function wireBackends() {
+  const d = window.codevizDesktop?.backends;
+  if (!(ROUTED && d)) return;
+  d.onChange(async (list) => {
+    const was = Object.fromEntries(state.backends.map((b) => [b.id, b.state]));
+    state.backends = list;
+    renderHostBanner();
+    if (list.some((b) => was[b.id] !== b.state)) {
+      await loadRepos();
+      if (pendingRoute && bOf(pendingRoute.backend)?.state === "connected") { const r = pendingRoute; pendingRoute = null; r.go(); }
+    }
+    if (!$("#settings").classList.contains("hidden")) renderConnections();
+  });
+}
+
+async function connectMachine(id, btn = null) {
+  if (btn) { btn.disabled = true; btn.textContent = "Connecting…"; }
+  try { await window.codevizDesktop.backends.connect(id); }
+  catch (e) { if (btn) { btn.disabled = false; btn.textContent = "Connect"; } toast(connErr(e).message); }
+}
+
+// The selected codebase's machine went offline / signed out: say so (only for its codebases).
+function renderHostBanner() {
+  const bar = $("#connBanner");
+  if (!ROUTED || !state.repo || state.backend === "local") { if (bar.dataset.host) { bar.classList.add("hidden"); delete bar.dataset.host; } return; }
+  const b = bOf(state.backend);
+  if (!b || b.state === "connected") { bar.classList.add("hidden"); delete bar.dataset.host; return; }
+  bar.dataset.host = b.id;
+  const busy = b.state === "connecting" || b.state === "reconnecting";
+  bar.innerHTML = `${esc(busy ? `${b.state === "connecting" ? "Connecting to" : "Reconnecting to"} ${bLabel(b.id)}…` : (b.error?.title || `${bLabel(b.id)} isn't connected`))}`
+    + (busy ? "" : ` <button class="btn sm" id="hostAct">${b.state === "signed-out" ? "Sign in again" : "Connect"}</button>`);
+  bar.classList.remove("hidden");
+  const act = $("#hostAct");
+  if (act) act.onclick = () => connectMachine(b.id, act);
+}
+
+let toastTimer = null;
+function toast(msg) {
+  let t = $("#toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; t.className = "toast glass"; document.body.appendChild(t); }
+  t.textContent = msg; t.classList.add("on");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 5000);
+}
+
+// Add codebase: where to look (This Mac: folder or git URL; a box: a folder there).
+function syncWhere() {
+  const live = state.backends.filter((b) => b.state === "connected");
+  for (const [selId, inputId] of [["#addWhere", "#addInput"], ["#heroWhere", "#heroInput"]]) {
+    const sel = $(selId); if (!sel) continue;
+    const cur = sel.value || state.backend;
+    sel.classList.toggle("hidden", live.length < 2);
+    sel.innerHTML = live.map((b) => `<option value="${esc(b.id)}">${esc(bLabel(b.id))}</option>`).join("");
+    sel.value = live.some((b) => b.id === cur) ? cur : "local";
+    const b = bOf(sel.value);
+    const hint = sel.value === "local" ? (state.conn?.mode === "remote" ? `Folder on ${state.conn.host}, under ${state.conn.roots[0]}` : "Local path or git URL")
+      : `Folder on ${bLabel(sel.value)}${b?.roots?.length ? `, under ${b.roots[0]}` : ""}`;
+    $(inputId).placeholder = hint;
+  }
 }
 
 /* Error card (D-024): title, what to do (markdown), raw details behind a toggle, optional retry.
@@ -390,12 +616,14 @@ function renderError(el, err, { retry } = {}) {
   el.innerHTML = `<div class="err-title"><i class="ic" data-ic="x"></i>${esc(info.title)}</div>
     ${info.hint ? `<div class="err-hint md">${md(info.hint)}</div>` : ""}
     <div class="err-actions">
-      ${retry ? `<button class="btn sm primary err-retry">Retry</button>` : ""}
+      ${info.kind === "backend_offline" && info.backend && info.backend !== "local" ? `<button class="btn sm primary err-connect">${info.state === "signed-out" ? "Sign in again" : "Connect"}</button>` : ""}
+      ${retry ? `<button class="btn sm ${info.kind === "backend_offline" ? "ghost" : "primary"} err-retry">Retry</button>` : ""}
       ${info.detail ? `<button class="btn sm ghost err-more">Details</button><button class="btn sm ghost err-copy">Copy</button>` : ""}
     </div>
     ${info.detail ? `<pre class="err-detail hidden">${esc(info.detail)}</pre>` : ""}`;
   hydrateIcons(el);
   el.querySelector(".err-retry")?.addEventListener("click", retry);
+  el.querySelector(".err-connect")?.addEventListener("click", (e) => connectMachine(info.backend, e.target));
   el.querySelector(".err-more")?.addEventListener("click", (e) => {
     const d = el.querySelector(".err-detail"); d.classList.toggle("hidden");
     e.target.textContent = d.classList.contains("hidden") ? "Details" : "Hide details";
@@ -405,31 +633,39 @@ function renderError(el, err, { retry } = {}) {
   });
 }
 
-async function addRepo(source, statusEl) {
+async function addRepo(source, statusEl, backend = "local") {
   statusEl.className = "status-line";
   statusEl.innerHTML = `<span class="sl-text">Starting…</span><button type="button" class="sl-cancel hidden">Cancel</button>`;
   try {
-    const job = await api("/api/repos", { method: "POST", body: { source } });
+    const job = await api("/api/repos", { method: "POST", backend, body: { source } });
     const cancel = $(".sl-cancel", statusEl);
     cancel.classList.remove("hidden");             // big folders take a while (D-030): let the user stop
-    cancel.onclick = () => { cancel.disabled = true; api(`/api/jobs/${job.id}/cancel`, { method: "POST" }).catch(() => {}); };
-    const res = await waitJob(job, (log) => { if (log.length) $(".sl-text", statusEl).textContent = log[log.length - 1]; });
+    cancel.onclick = () => { cancel.disabled = true; api(`/api/jobs/${job.id}/cancel`, { method: "POST", backend }).catch(() => {}); };
+    const res = await waitJob(job, (log) => { if (log.length) $(".sl-text", statusEl).textContent = log[log.length - 1]; }, backend);
     statusEl.classList.add("hidden");
     closePopovers();
     await loadRepos();
-    await selectRepo(res.repo_id);
+    await selectRepo(res.repo_id, "", null, backend);
   } catch (e) {
     if (e.cancelled) { statusEl.className = "status-line"; statusEl.textContent = "Cancelled."; return; }
-    renderError(statusEl, e, { retry: () => addRepo(source, statusEl) });
+    renderError(statusEl, e, { retry: () => addRepo(source, statusEl, backend) });
   }
 }
 
-async function selectRepo(id, path = "", sel = null) {
+async function selectRepo(id, path = "", sel = null, backend = null) {
+  if (cmp.open) closeComparison();                 // picking a codebase leaves the comparison
   closePanel(true);
   if (state.mode === "code") closeCode();
+  const known = state.repos.find((r) => r.id === id && (!backend || r.backend === backend))
+    || state.repos.find((r) => r.id === id && r.backend === state.backend);
+  const b = backend || known?.backend || "local";
+  state.backend = b;
+  if (state.mbackend !== b) await useMachine(b);   // Model / Chat agent settings follow the machine
   state.repo = await api(`/api/repos/${id}`);
-  localStorage.setItem("codeviz.repo", id);
-  $("#repoName").textContent = state.repo.repo_name;
+  state.repo.backend = b;
+  localStorage.setItem("codeviz.repo", b === "local" ? id : `${b}/${id}`);
+  $("#repoName").innerHTML = esc(state.repo.repo_name) + (b !== "local" ? ` <span class="host-badge">${esc(bLabel(b))}</span>` : "");
+  renderHostBanner();
   $("#hero").classList.add("hidden");
   state.trail = await trailFor(path);
   path = state.trail.length ? state.trail[state.trail.length - 1].path : "";
@@ -1529,7 +1765,7 @@ function wireCode() {
 let lastHash = "";
 function writeHash() {
   if (!state.repo) return;
-  const q = new URLSearchParams({ repo: state.repo.id });
+  const q = new URLSearchParams({ repo: state.backend === "local" ? state.repo.id : `${state.backend}/${state.repo.id}` });
   if (state.path) q.set("path", state.path);
   if (state.sel) q.set("sel", state.sel);
   if (state.repoPanel) q.set("panel", "repo");
@@ -1543,13 +1779,30 @@ function writeHash() {
 //   #repo=<id>[&path=<level>][&sel=<part>][&view=chat|code][&panel=repo][&mode=code]   show a cached repo
 //   #open=<local path or git URL>[&path=..][&sel=..]      open by source, indexing it first if needed
 //   #settings=<codebases|model|plugins|storage|appearance>  open the settings page (on load)
+//   #compare=<comparison id>[&row=<row id>][&view=chat]   a saved comparison (D-034)
 async function routeHash() {
   if (location.hash === lastHash) return;     // our own replaceState
   const h = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
   if (h.view === "chat" || h.view === "code") state.view = h.view;
-  if (h.open) return openSource(h.open, h.path || "", h.sel || null);
-  if (h.repo && state.repos.some((r) => r.id === h.repo)) {
-    await selectRepo(h.repo, h.path || "", h.sel || null);
+  if (h.open) return openSource(h.open, h.path || "", h.sel || null, h.backend || "local");
+  if (h.compare) {
+    const [cb, cid] = h.compare.includes("/") ? h.compare.split("/", 2) : ["local", h.compare];
+    await openComparisonById(cid, { row: h.row || null, view: h.view || null }, cb);
+    return true;
+  }
+  const [rb, rid] = h.repo && h.repo.includes("/") ? h.repo.split("/", 2) : ["local", h.repo];
+  if (h.repo && rb !== "local" && bOf(rb) && bOf(rb).state !== "connected") {
+    // A codebase on a box that isn't connected yet: offer to connect, then open it (D-035).
+    pendingRoute = { backend: rb, go: () => { lastHash = null; routeHash(); } };
+    showBusy(`${rid} is on ${bLabel(rb)}`, bOf(rb).state === "signed-out" ? "Sign in again to open it." : "Connect to it to open it.");
+    $("#busyRetry").textContent = bOf(rb).state === "signed-out" ? "Sign in again" : "Connect";
+    $("#busyRetry").classList.remove("hidden");
+    $("#busyRetry").onclick = () => connectMachine(rb);
+    return true;
+  }
+  if (h.repo && state.repos.some((r) => r.id === rid && r.backend === rb)) {
+    hideBusy();
+    await selectRepo(rid, h.path || "", h.sel || null, rb);
     if (h.panel === "repo") openRepoPanel(state.view);
     if (h.mode === "code") openCode({});
     return true;
@@ -1557,24 +1810,509 @@ async function routeHash() {
   return false;
 }
 
-async function openSource(source, path = "", sel = null) {
+let pendingRoute = null;                         // {backend, go}: a deep link waiting for its box to connect
+async function openSource(source, path = "", sel = null, backend = "local") {
+  if (backend !== "local" && bOf(backend) && bOf(backend).state !== "connected") {
+    pendingRoute = { backend, go: () => openSource(source, path, sel, backend) };
+    connectMachine(backend);
+  }
+  if (backend !== "local" && bOf(backend)?.state !== "connected") {
+    showBusy(`Waiting for ${bLabel(backend)}`, "Connecting… (finish signing in in Terminal if it asks)");
+    return;
+  }
   closePanel(true);
   clearDiagram();
   $("#hero").classList.add("hidden");
   const name = source.replace(/\/+$/, "").split(/[\/:]/).pop().replace(/\.git$/, "");
   showBusy(`Opening ${name}`, source);
   try {
-    const job = await api("/api/open", { method: "POST", body: { source } });
-    const res = await waitJob(job, (log) => { if (log.length) $("#busyLine").textContent = log[log.length - 1]; });
+    const job = await api("/api/open", { method: "POST", backend, body: { source } });
+    const res = await waitJob(job, (log) => { if (log.length) $("#busyLine").textContent = log[log.length - 1]; }, backend);
     hideBusy();
     await loadRepos();
-    await selectRepo(res.repo_id, path, sel);
+    await selectRepo(res.repo_id, path, sel, backend);
   } catch (e) {
     showBusy(`Couldn't open ${name}`, e.message);
     $("#busy").classList.add("error");
     $("#busyRetry").classList.remove("hidden");
     $("#busyRetry").onclick = () => openSource(source, path, sel);
   }
+}
+
+/* ------------------------------------------------------------ comparison (D-034) */
+// A matrix of matching parts across 2-3 codebases (rows = roles, columns = codebases) with a
+// Details / Chat panel. Each codebase keeps one colour throughout (chips, pills, code links).
+const CMP_COLOR = [0, 2, 6].map(colorVar);
+const CMP_STATUS = {
+  fork: { different: "Changed", unique: "Fork only", extended: "Extended", similar: "Similar", unchanged: "Same" },
+  extension: { different: "Different", unique: "Only one", extended: "Extended", similar: "Similar", unchanged: "Untouched" },
+  independent: { different: "Different", unique: "Only one", extended: "Extended", similar: "Similar", unchanged: "Same" },
+};
+const cmp = { rec: null, row: null, view: "details", pick: [], busy: false, showAll: false, resolved: {}, open: false, backend: "local" };
+const pickKey = (r) => `${r.backend || "local"}|${r.id}`;
+const parsePick = (k) => { const [backend, id] = k.split("|"); return { backend, id }; };
+// Where a codebase in the open comparison lives: comparisons stored on a box list its codebases as
+// "local" (local to that box); cross-machine ones (stored on this Mac) name each machine (D-035).
+const cmpRepoB = (r) => (r.backend && r.backend !== "local" ? r.backend : cmp.backend);
+
+const cmpIdx = (label) => "ABC".indexOf(label);
+const cmpMode = () => cmp.rec?.relation?.mode || "independent";
+const cmpStatus = (s) => CMP_STATUS[cmpMode()]?.[s] || s;
+
+/* ---- picker popover */
+function renderCmpPick() {
+  cmp.pick = cmp.pick.filter((k) => state.repos.some((r) => pickKey(r) === k));
+  const names = Object.fromEntries(state.repos.map((r) => [pickKey(r), r.repo_name]));
+  const multi = state.backends.length > 1;
+  $("#cmpPick").innerHTML = state.repos.length ? state.repos.map((r) => {
+    const n = cmp.pick.indexOf(pickKey(r));
+    return `<button class="cmp-opt${n >= 0 ? " on" : ""}" data-k="${esc(pickKey(r))}">
+      <span class="cmp-num"${n >= 0 ? ` style="--c:${CMP_COLOR[n]}"` : ""}>${n >= 0 ? n + 1 : ""}</span>
+      <span class="cmp-opt-name">${esc(r.repo_name)}</span>${multi ? `<span class="host-badge">${esc(bLabel(r.backend))}</span>` : ""}
+      <small>${r.stats.modules.toLocaleString()} files</small></button>`;
+  }).join("") : `<div class="muted pad">Add a codebase first.</div>`;
+  $$("#cmpPick .cmp-opt").forEach((b) => b.onclick = () => {
+    const i = cmp.pick.indexOf(b.dataset.k);
+    if (i >= 0) cmp.pick.splice(i, 1); else if (cmp.pick.length < 3) cmp.pick.push(b.dataset.k);
+    renderCmpPick();
+  });
+  $("#cmpGo").disabled = cmp.pick.length < 2;
+  const across = new Set(cmp.pick.map((k) => parsePick(k).backend)).size > 1;
+  $("#cmpPickNote").textContent = !cmp.pick.length ? "Pick 2 or 3. The first is the base."
+    : cmp.pick.length < 2 ? `Base: ${names[cmp.pick[0]]} · pick one more`
+    : across ? "Across machines: built on this Mac from summaries (no source files move)."
+    : `Base: ${names[cmp.pick[0]]}`;
+}
+
+async function renderCmpSaved() {
+  const live = state.backends.filter((b) => b.state === "connected");
+  const lists = await Promise.all(live.map(async (b) => {
+    try { return (await api("/api/comparisons", { backend: b.id })).map((c) => ({ ...c, backend: b.id })); } catch { return []; }
+  }));
+  const saved = lists.flat().sort((x, y) => (y.chat_updated_at || y.generated_at) - (x.chat_updated_at || x.generated_at));
+  $("#cmpSavedWrap").classList.toggle("hidden", !saved.length);
+  $("#cmpSaved").innerHTML = saved.map((c) => `<button class="cmp-saved-item" data-id="${esc(c.id)}">
+      <span class="cmp-saved-names">${c.names.map((n, i) => `<span class="cmp-dot" style="--c:${CMP_COLOR[i]}"></span>${esc(n)}`).join(`<span class="cmp-vs">vs</span>`)}</span>
+      <span class="cl-meta">${ago(c.chat_updated_at || c.generated_at)}</span></button>`).join("");
+  $$("#cmpSaved .cmp-saved-item").forEach((b, i) => b.onclick = () => { closePopovers(); openComparisonById(b.dataset.id, {}, saved[i].backend); });
+}
+
+// Dev-box windows: copy a codebase from this Mac to the box, so it can be compared with code that
+// only lives there (e.g. open-source upstream vs an out-of-tree variant). Mac -> box only.
+function renderCmpImport() {
+  const box = $("#cmpImport"), d = window.codevizDesktop;
+  const boxes = ROUTED ? state.backends.filter((b) => b.kind === "remote" && b.state === "connected") : [];
+  const can = d?.importList && (state.conn?.mode === "remote" || boxes.length);
+  box.classList.toggle("hidden", !can);
+  if (!can) return;
+  cmp.importTo = state.conn?.mode === "remote" ? null : (boxes.find((b) => b.id === cmp.importTo) || boxes[0]).id;
+  box.innerHTML = `<button class="cmp-import-toggle" id="cmpImpToggle"><i class="ic" data-ic="copy"></i>Copy a codebase from this Mac${cmp.importTo ? " to" : "…"}</button>`
+    + (cmp.importTo ? `<select id="cmpImpTo" class="where">${boxes.map((b) => `<option value="${esc(b.id)}"${b.id === cmp.importTo ? " selected" : ""}>${esc(bLabel(b.id))}</option>`).join("")}</select>` : "")
+    + `<div id="cmpImpList"></div>`;
+  if ($("#cmpImpTo")) $("#cmpImpTo").onchange = (e) => { cmp.importTo = e.target.value; };
+  hydrateIcons(box);
+  $("#cmpImpToggle").onclick = async () => {
+    const list = $("#cmpImpList");
+    list.innerHTML = `<div class="muted pad">Loading codebases on this Mac…</div>`;
+    const mac = await d.importList();
+    list.innerHTML = mac.length ? mac.map((r) => `<div class="cmp-imp-item"><span>${esc(r.name)}</span><small>${r.files.toLocaleString()} files</small>
+      <button class="btn sm" data-id="${esc(r.id)}">Copy</button></div>`).join("")
+      + `<p class="note">Copies the files (not the git history) to ~/.codeviz/imports on ${esc(cmp.importTo ? bLabel(cmp.importTo) : state.conn.host)}. Nothing is copied back.</p>`
+      : `<div class="muted pad">No codebases in Codeviz on this Mac.</div>`;
+    $$("#cmpImpList button[data-id]").forEach((b) => b.onclick = () => importFromMac(b));
+  };
+}
+
+async function importFromMac(btn) {
+  const row = btn.closest(".cmp-imp-item");
+  btn.disabled = true; btn.textContent = "Copying…";
+  try {
+    const to = cmp.importTo || "local";
+    const { path } = await window.codevizDesktop.importCodebase(btn.dataset.id, cmp.importTo);
+    btn.textContent = "Indexing…";
+    const res = await waitJob(await api("/api/repos", { method: "POST", backend: to, body: { source: path } }), () => {}, to);
+    await loadRepos();
+    const k = `${to}|${res.repo_id}`;
+    if (!cmp.pick.includes(k) && cmp.pick.length < 3) cmp.pick.push(k);
+    renderCmpPick();
+    btn.textContent = "Copied";
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Copy";
+    const err = document.createElement("div");
+    row.after(err);
+    renderError(err, typeof connErr === "function" ? connErr(e) : { message: e.message });
+  }
+}
+
+/* ---- open / build */
+async function startComparison(keys, refresh = false) {
+  closePopovers();
+  showCompareShell();
+  const items = keys.map(parsePick);
+  const nameOf = (it) => state.repos.find((r) => r.id === it.id && r.backend === it.backend)?.repo_name || it.id;
+  $("#cmpChips").innerHTML = items.map((it, i) => cmpChip(nameOf(it), i)).join("");
+  $("#cmpMode").textContent = ""; $("#cmpHeadline").textContent = "";
+  const grid = $("#cmpGrid");
+  grid.innerHTML = `<div class="cmp-busy"><span class="shimmer">Comparing the codebases…</span><div id="cmpBusyLine" class="cmp-busy-line">Starting</div></div>`;
+  const line = (t) => { const l = $("#cmpBusyLine"); if (l && t) l.textContent = t; };
+  const onLog = (log) => line(log[log.length - 1]);
+  try {
+    const machines = [...new Set(items.map((it) => it.backend))];
+    let rec;
+    if (machines.length === 1) {                      // all on one machine: compare there (D-034)
+      const b = machines[0];
+      const job = await api("/api/comparisons", { method: "POST", backend: b, body: { repos: items.map((it) => it.id), provider: providerBodyFor(b), refresh } });
+      rec = { ...(await waitJob(job, onLog, b)), backend: b };
+    } else {                                           // across machines: on this Mac, from summaries (D-035)
+      const members = [];
+      for (const it of items.filter((x) => x.backend !== "local")) {
+        line(`Getting the summary of ${nameOf(it)} from ${bLabel(it.backend)}…`);
+        let snap = await api(`/api/repos/${it.id}/snapshot`, { backend: it.backend });
+        if (!snap.level) {                             // its diagram is drawn by AI on its own machine
+          line(`Drawing ${nameOf(it)}'s diagram on ${bLabel(it.backend)} first…`);
+          const job = await api(`/api/repos/${it.id}/level`, { method: "POST", backend: it.backend, body: { provider: providerBodyFor(it.backend), path: "" } });
+          await waitJob(job, onLog, it.backend);
+          snap = await api(`/api/repos/${it.id}/snapshot`, { backend: it.backend });
+        }
+        members.push({ backend: it.backend, repo: it.id, host: bLabel(it.backend), snapshot: snap });
+      }
+      const body = { repos: items.filter((x) => x.backend === "local").map((x) => x.id), members, refresh,
+        order: items.map((x) => (x.backend === "local" ? `local:${x.id}` : `${x.backend}:${x.id}`)), provider: providerBodyFor("local") };
+      const job = await api("/api/comparisons", { method: "POST", backend: "local", body });
+      rec = { ...(await waitJob(job, onLog, "local")), backend: "local" };
+    }
+    showComparison(rec);
+  } catch (e) {
+    grid.innerHTML = `<div class="cmp-err"></div>`;
+    renderError($(".cmp-err", grid), e, { retry: () => startComparison(keys, refresh) });
+  }
+}
+
+async function openComparisonById(cid, opts = {}, backend = "local") {
+  try { showComparison({ ...(await api(`/api/comparisons/${cid}`, { backend })), backend }, opts); }
+  catch (e) { showCompareShell(); $("#cmpGrid").innerHTML = `<div class="cmp-err"></div>`; renderError($("#cmpGrid .cmp-err"), e); }
+}
+
+function showCompareShell() {
+  if (state.mode === "code") closeCode();
+  closePanel(true);
+  cmp.open = true;
+  if (!state.repo) $("#repoName").textContent = "Codebases";
+  $("#compareView").classList.remove("hidden");
+  $("#cmpBack").classList.add("hidden");
+  document.body.classList.add("comparing");
+}
+
+const cmpChip = (name, i) => `<span class="cmp-chip" style="--c:${CMP_COLOR[i]}"><span class="cmp-dot"></span>${esc(name)}${i === 0 ? `<small>base</small>` : ""}</span>`;
+
+function cmpModeText(rec) {
+  const name = (label) => rec.repos[cmpIdx(label)]?.name || label;
+  const p = rec.relation.pairs.find((x) => x.kind !== "independent");
+  if (!p) return "Independent codebases";
+  return p.kind === "fork" ? `${name(p.other)} is a fork of ${name(p.base)}` : `${name(p.other)} extends ${name(p.base)}`;
+}
+
+function showComparison(rec, { row = null, view = null } = {}) {
+  if (cmp.rec?.meta.id !== rec.meta.id) { cmp.showAll = false; cmp.resolved = {}; }
+  cmp.rec = rec;
+  cmp.backend = rec.backend || "local";
+  showCompareShell();
+  $("#cmpChips").innerHTML = rec.repos.map((r, i) => cmpChip(r.name + (state.backends.length > 1 ? ` · ${bLabel(cmpRepoB(r))}` : ""), i)).join("");
+  $("#cmpMode").textContent = cmpModeText(rec) + (rec.cross_machine ? " · built on this Mac from summaries" : "")
+    + (cmp.backend !== "local" ? ` · on ${bLabel(cmp.backend)}` : "");
+  $("#cmpMode").dataset.mode = rec.relation.mode;
+  $("#cmpHeadline").textContent = rec.result.headline;
+  $("#cmpStale").classList.toggle("hidden", !rec.stale);
+  renderMatrix();
+  if (row && rec.result.rows.some((r) => r.id === row)) selectCmpRow(row, view || "details");
+  else if (view === "chat") openCmpOverview("chat");
+  else closeCmpPanel();
+  writeCmpHash();
+}
+
+function renderMatrix() {
+  const rec = cmp.rec, n = rec.repos.length, grid = $("#cmpGrid");
+  grid.style.setProperty("--cols", `minmax(210px, 1.15fr) repeat(${n}, minmax(170px, 1fr))`);
+  const quiet = (r) => r.status === "unchanged" && cmpMode() !== "independent";
+  const rows = rec.result.rows, shown = cmp.showAll ? rows : rows.filter((r) => !quiet(r));
+  const hidden = rows.length - shown.length;
+  const head = `<div class="cg-row cg-headrow"><div class="cg-h">Role</div>${rec.repos.map((r, i) =>
+    `<div class="cg-h"><span class="cmp-dot" style="--c:${CMP_COLOR[i]}"></span>${esc(r.name)}</div>`).join("")}</div>`;
+  const body = shown.map((row) => `<div class="cg-row${cmp.row === row.id ? " on" : ""}" data-row="${esc(row.id)}" tabindex="0">
+      <div class="cg-role"><div class="cg-role-top"><span class="cg-role-name">${esc(row.role)}</span>
+        <span class="st st-${esc(row.status)}">${esc(cmpStatus(row.status))}</span></div>
+        <div class="cg-diff">${esc(row.difference)}</div></div>
+      ${row.cells.map((c) => {
+        const i = cmpIdx(c.codebase), repo = rec.repos[i];
+        const pills = c.parts.map((pid) => `<button class="cg-part" style="--c:${CMP_COLOR[i]}" data-repo="${esc(repo.id)}" data-b="${esc(cmpRepoB(repo))}" data-part="${esc(pid)}" title="Open ${esc(repo.parts[pid] || pid)} in ${esc(repo.name)}">${esc(repo.parts[pid] || pid)}</button>`).join("");
+        return `<div class="cg-cell">${pills || `<span class="cg-none">—</span>`}${c.note ? `<div class="cg-note">${esc(c.note)}</div>` : ""}</div>`;
+      }).join("")}</div>`).join("");
+  const more = hidden || cmp.showAll && rows.some(quiet)
+    ? `<button class="cg-more">${cmp.showAll ? "Hide unchanged roles" : `${hidden} unchanged role${hidden === 1 ? "" : "s"} · show`}</button>` : "";
+  grid.innerHTML = head + body + more;
+  $$(".cg-row[data-row]", grid).forEach((el) => {
+    el.onclick = (e) => { if (!e.target.closest(".cg-part")) selectCmpRow(el.dataset.row); };
+    el.onkeydown = (e) => { if (e.key === "Enter") selectCmpRow(el.dataset.row); };
+  });
+  $$(".cg-part", grid).forEach((b) => b.onclick = () => openComparePart(b.dataset.repo, b.dataset.part, b.dataset.b));
+  const m = $(".cg-more", grid);
+  if (m) m.onclick = () => { cmp.showAll = !cmp.showAll; renderMatrix(); };
+}
+
+/* ---- panel */
+function openCmpPanelShell(name, tag, view) {
+  $("#cmpPanel").classList.add("open");
+  $("#cmpPanel").setAttribute("aria-hidden", "false");
+  $("#compareView").classList.add("with-panel");
+  $("#cpName").textContent = name;
+  $("#cpTag").innerHTML = tag;
+  setCmpView(view || cmp.view);
+}
+
+function selectCmpRow(id, view = null) {
+  const row = cmp.rec.result.rows.find((r) => r.id === id);
+  if (!row) return;
+  cmp.row = id;
+  $$("#cmpGrid .cg-row[data-row]").forEach((el) => el.classList.toggle("on", el.dataset.row === id));
+  openCmpPanelShell(row.role, `<span class="st st-${esc(row.status)}">${esc(cmpStatus(row.status))}</span> ${esc(row.difference)}`, view);
+  writeCmpHash();
+}
+
+function openCmpOverview(view = "details") {
+  cmp.row = null;
+  $$("#cmpGrid .cg-row.on").forEach((el) => el.classList.remove("on"));
+  openCmpPanelShell("All codebases", esc(cmpModeText(cmp.rec)), view);
+  writeCmpHash();
+}
+
+function closeCmpPanel() {
+  cmp.row = null;
+  $("#cmpPanel").classList.remove("open");
+  $("#cmpPanel").setAttribute("aria-hidden", "true");
+  $("#compareView").classList.remove("with-panel");
+  $$("#cmpGrid .cg-row.on").forEach((el) => el.classList.remove("on"));
+  writeCmpHash();
+}
+
+function setCmpView(view) {
+  cmp.view = view;
+  $$("#cpSeg button").forEach((b) => b.classList.toggle("on", b.dataset.cview === view));
+  requestAnimationFrame(() => {
+    const on = $("#cpSeg button.on"), ind = $("#cpSeg .seg-ind");
+    if (on) { ind.style.left = `${on.offsetLeft}px`; ind.style.width = `${on.offsetWidth}px`; }
+  });
+  $("#cpDetails").classList.toggle("hidden", view !== "details");
+  $("#cpChat").classList.toggle("hidden", view !== "chat");
+  if (view === "details") renderCmpDetails(); else loadCmpChat();
+  writeCmpHash();
+}
+
+const shortLoc = (loc) => loc.split(":").pop().split("/").pop();
+
+function renderCmpDetails() {
+  const rec = cmp.rec, box = $("#cpDetails");
+  const row = rec.result.rows.find((r) => r.id === cmp.row);
+  const code = (label, loc) => {
+    const ref = rec.refs?.[label]?.[loc];
+    return ref ? `<button class="cd-code" style="--c:${CMP_COLOR[cmpIdx(label)]}" data-label="${label}" data-loc="${esc(loc)}" title="${esc(ref.path)}:${ref.line}"><i class="ic" data-ic="code"></i>${esc(shortLoc(loc))}</button>` : "";
+  };
+  if (!row) {
+    box.innerHTML = `<div class="cd-sec"><div class="cd-label">Takeaways</div><ul class="cd-take">${rec.result.takeaways.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>
+      <div class="cd-sec"><div class="cd-label">Codebases</div>${rec.repos.map((r, i) => `<div class="cd-repo">${cmpChip(r.name, i)}
+        <button class="btn sm ghost" data-open="${esc(r.id)}" data-b="${esc(cmpRepoB(r))}">Open diagram</button></div>`).join("")}</div>
+      <p class="note">Select a row to see the design choices behind it, or ask in Chat.</p>`;
+  } else {
+    const choices = row.choices.map((ch) => `<section class="cd-choice"><h4>${esc(ch.topic)}</h4>
+      ${ch.picks.map((p) => { const i = cmpIdx(p.codebase); return `<div class="cd-pick" style="--c:${CMP_COLOR[i]}">
+        <div class="cd-who"><span class="cmp-dot"></span>${esc(rec.repos[i]?.name || p.codebase)}</div>
+        <div class="cd-text">${esc(p.choice)}</div>${p.code.length ? `<div class="cd-codes">${p.code.map((l) => code(p.codebase, l)).join("")}</div>` : ""}</div>`; }).join("")}
+      <div class="cd-trade"><span>Tradeoff</span>${esc(ch.tradeoff)}</div></section>`).join("");
+    const where = row.cells.map((c) => { const i = cmpIdx(c.codebase), r = rec.repos[i]; return `<div class="cd-where">
+      <span class="cd-who"><span class="cmp-dot" style="--c:${CMP_COLOR[i]}"></span>${esc(r.name)}</span>
+      ${c.parts.length ? c.parts.map((pid) => `<button class="cg-part" style="--c:${CMP_COLOR[i]}" data-repo="${esc(r.id)}" data-b="${esc(cmpRepoB(r))}" data-part="${esc(pid)}">${esc(r.parts[pid] || pid)}</button>`).join("") : `<span class="cg-none">none</span>`}</div>`; }).join("");
+    box.innerHTML = (choices || `<p class="note">No design differences recorded for this role.</p>`)
+      + `<div class="cd-sec"><div class="cd-label">In each codebase</div>${where}</div>`;
+  }
+  hydrateIcons(box);
+  $$(".cd-code", box).forEach((b) => b.onclick = () => {
+    const i = cmpIdx(b.dataset.label), ref = rec.refs[b.dataset.label][b.dataset.loc];
+    openCompareCode(rec.repos[i].id, ref.path, ref.line, ref.end_line || ref.line, cmpRepoB(rec.repos[i]));
+  });
+  $$(".cg-part", box).forEach((b) => b.onclick = () => openComparePart(b.dataset.repo, b.dataset.part, b.dataset.b));
+  $$("[data-open]", box).forEach((b) => b.onclick = () => openComparePart(b.dataset.open, null, b.dataset.b));
+}
+
+/* ---- leaving to a codebase (diagram or code), with a way back */
+async function leaveCompare() {
+  cmp.open = false;
+  $("#compareView").classList.add("hidden");
+  document.body.classList.remove("comparing");
+  $("#cmpBack").classList.remove("hidden");
+}
+async function openComparePart(repoId, partId, backend = cmp.backend) {
+  await leaveCompare();
+  state.view = "explain";
+  await selectRepo(repoId, "", partId || null, backend);
+}
+async function openCompareCode(repoId, file, line, end, backend = cmp.backend) {
+  await leaveCompare();
+  if (state.repo?.id !== repoId || state.backend !== backend) await selectRepo(repoId, "", null, backend);
+  openCode({ file, line, end });
+}
+function backToCompare() {
+  if (!cmp.rec) return;
+  showComparison(cmp.rec, { row: cmp.row, view: cmp.row || $("#cmpPanel").classList.contains("open") ? cmp.view : null });
+}
+function closeComparison() {
+  cmp.open = false;
+  $("#compareView").classList.add("hidden");
+  $("#cmpBack").classList.add("hidden");
+  document.body.classList.remove("comparing");
+  writeHash();
+}
+
+function writeCmpHash() {
+  if (!cmp.open || !cmp.rec) return;
+  const q = new URLSearchParams({ compare: cmp.backend === "local" ? cmp.rec.meta.id : `${cmp.backend}/${cmp.rec.meta.id}` });
+  if (cmp.row) q.set("row", cmp.row);
+  if ($("#cmpPanel").classList.contains("open") && cmp.view === "chat") q.set("view", "chat");
+  lastHash = `#${q}`;
+  history.replaceState(null, "", lastHash);
+}
+
+/* ---- chat over all compared codebases */
+const cmpMsgHtml = (m) => {
+  if (m.role === "user") {
+    const row = m.row && cmp.rec.result.rows.find((r) => r.id === m.row);
+    return `${row ? `<div class="msg-view">about ${esc(row.role)}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`;
+  }
+  return `<div class="msg bot">${md(m.content)}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
+};
+
+async function loadCmpChat() {
+  const cid = cmp.rec.meta.id, row = cmp.rec.result.rows.find((r) => r.id === cmp.row);
+  $("#cpCtx").textContent = `${cmp.rec.repos.map((r) => r.name).join(" vs ")}${row ? ` · ${row.role}` : ""}`;
+  const box = $("#cpMsgs");
+  if (cmp.busy) return;
+  let chat;
+  try { chat = await api(`/api/comparisons/${cid}/chat`, { backend: cmp.backend }); } catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
+  if (cmp.rec?.meta.id !== cid) return;
+  box.innerHTML = chat.messages.length ? chat.messages.map(cmpMsgHtml).join("")
+    : `<div class="suggest">${cmpSuggestions(row).map((s) => `<button>${esc(s)}</button>`).join("")}</div>`;
+  $$(".suggest button", box).forEach((b) => b.onclick = () => sendCmpChat(b.textContent));
+  box.scrollTop = box.scrollHeight;
+  linkifyCompareChat(box);
+}
+
+function cmpSuggestions(row) {
+  const names = cmp.rec.repos.map((r) => r.name);
+  if (row) return [`Why do they differ in ${row.role}?`, `Walk me through ${row.role} in ${names[1]} vs ${names[0]}`];
+  const mode = cmpMode();
+  if (mode === "extension") return [`Where does ${names[1]} hook into ${names[0]}?`, "What would break if the base changed its internals?"];
+  if (mode === "fork") return [`What did ${names[1]} change, and why?`, "How hard would it be to upstream the changes?"];
+  return ["What are the biggest design differences?", "Which would be easier to extend, and why?"];
+}
+
+async function sendCmpChat(text) {
+  text = text.trim();
+  if (!text || cmp.busy || !cmp.rec) return;
+  const cid = cmp.rec.meta.id, box = $("#cpMsgs"), cb = cmp.backend;
+  if (state.mbackend !== cb) await useMachine(cb);   // the comparison's machine answers (D-035)
+  cmp.busy = true;
+  $("#cpInput").value = "";
+  if ($(".suggest", box)) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", cmpMsgHtml({ role: "user", content: text, row: cmp.row })
+    + `<div class="msg bot thinking cmp-pending"><span class="shimmer">Reading the codebases…</span><div class="steps"></div></div>`);
+  box.scrollTop = box.scrollHeight;
+  try {
+    const job = await api(`/api/comparisons/${cid}/chat`, { method: "POST", backend: cb,
+      body: { provider: providerBodyFor(cb), message: text, row: cmp.row, capabilities: chatCaps() } });
+    await waitJob(job, (log) => {
+      const steps = log.filter((l) => /^\[\d+\]/.test(l)), el = $(".cmp-pending .steps", box);
+      if (el) el.innerHTML = steps.slice(-4).map((x) => `<div>${esc(x.replace(/^\[\d+\]\s*/, ""))}</div>`).join("");
+      box.scrollTop = box.scrollHeight;
+    });
+  } catch (e) {
+    $(".cmp-pending", box)?.remove();
+    box.insertAdjacentHTML("beforeend", `<div class="msg err">${esc(e.message)}</div>`);
+    cmp.busy = false;
+    return;
+  }
+  cmp.busy = false;
+  if (cmp.rec?.meta.id === cid && cmp.view === "chat") loadCmpChat();
+}
+
+// Answers tag code with the codebase key ("sglang:python/x.py:120", "ext:Class.method"); each
+// becomes a link into that codebase, tinted with its colour. Untagged refs stay text.
+async function linkifyCompareChat(box) {
+  const rec = cmp.rec, byKey = Object.fromEntries(rec.repos.map((r, i) => [r.key, { ...r, i, b: cmpRepoB(r) }]));
+  const targets = [];                  // tagged: {node, repo, ref}; untagged: {node, ref, any: true}
+  $$(".msg.bot:not([data-linked]) code", box).forEach((c) => {
+    if (c.closest("pre")) return;
+    const text = c.textContent.trim(), m = /^([A-Za-z0-9_.-]+):(.+)$/.exec(text);
+    if (m && byKey[m[1]]) targets.push({ node: c, repo: byKey[m[1]], ref: splitRef(m[2]) });
+    else if (/^[A-Za-z_][\w./-]{2,160}$/.test(text) && /[A-Z_.\/]/.test(text)) targets.push({ node: c, ref: splitRef(text), any: true });
+  });
+  $$(".msg.bot", box).forEach((b) => { b.dataset.linked = "1"; });
+  const want = {};
+  for (const t of targets) {
+    for (const r of t.any ? Object.values(byKey) : [t.repo]) {
+      if (!(`${r.id}|${t.ref.name}` in cmp.resolved)) (want[r.id] ||= new Set()).add(t.ref.name);
+    }
+  }
+  await Promise.all(Object.entries(want).map(async ([rid, names]) => {
+    try {
+      const r = Object.values(byKey).find((x) => x.id === rid);
+      const got = await api(`/api/repos/${rid}/resolve`, { method: "POST", backend: r?.b || cmp.backend, body: { path: "", names: [...names] } });
+      names.forEach((n) => { cmp.resolved[`${rid}|${n}`] = got[n] || null; });
+    } catch { /* leave as text */ }
+  }));
+  for (const t of targets) {
+    if (t.any) {                         // untagged: link only when exactly one codebase has it
+      const found = Object.values(byKey).filter((r) => cmp.resolved[`${r.id}|${t.ref.name}`]);
+      if (found.length !== 1) continue;
+      t.repo = found[0];
+    }
+    const hit = cmp.resolved[`${t.repo.id}|${t.ref.name}`];
+    if (!hit) continue;
+    const line = t.ref.line || hit.line, end = t.ref.line ? (t.ref.end || t.ref.line) : (hit.end_line || hit.line);
+    const b = document.createElement("button");
+    b.className = "cref chat-ref cmp-ref";
+    b.style.setProperty("--c", CMP_COLOR[t.repo.i]);
+    b.title = `${t.repo.name}: ${hit.path}:${line}`;
+    b.innerHTML = t.node.outerHTML;
+    b.onclick = () => openCompareCode(t.repo.id, hit.path, line, end, t.repo.b);
+    t.node.replaceWith(b);
+  }
+}
+
+function wireCompare() {
+  $("#compareBtn").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("#comparePop"), open = pop.classList.contains("hidden");
+    closePopovers();
+    if (!open) return;
+    if (!cmp.pick.length && state.repo) cmp.pick = [`${state.backend}|${state.repo.id}`];
+    pop.classList.remove("hidden"); placeUnder(pop, $("#compareBtn"));
+    renderCmpPick(); renderCmpImport(); renderCmpSaved();
+  };
+  $("#comparePop").addEventListener("click", (e) => e.stopPropagation());
+  $("#cmpGo").onclick = () => startComparison([...cmp.pick]);
+  $("#cmpClose").onclick = closeComparison;
+  $("#cmpBack").onclick = backToCompare;
+  $("#cmpAsk").onclick = () => openCmpOverview("chat");
+  $("#cmpStale").onclick = () => startComparison(cmp.rec.repos.map((r) => `${cmpRepoB(r)}|${r.id}`), true);
+  $("#cpClose").onclick = closeCmpPanel;
+  $$("#cpSeg button").forEach((b) => b.onclick = () => setCmpView(b.dataset.cview));
+  $("#cpForm").onsubmit = (e) => { e.preventDefault(); sendCmpChat($("#cpInput").value); };
+  $("#cpInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendCmpChat($("#cpInput").value); }
+  });
+  $("#cpReset").onclick = async () => {
+    if (cmp.busy || !cmp.rec) return;
+    await api(`/api/comparisons/${cmp.rec.meta.id}/chat`, { method: "DELETE", backend: cmp.backend });
+    loadCmpChat();
+  };
 }
 
 /* ------------------------------------------------------------ theme */
@@ -1599,7 +2337,10 @@ function openSettings(section = "codebases") {
   if (!window.codevizDesktop?.reveal) $("#plReveal").textContent = "Copy path";
   showSection(section);
 }
-function closeSettings() { $("#settings").classList.add("hidden"); }
+function closeSettings() {
+  $("#settings").classList.add("hidden");
+  if (state.mbackend !== state.backend) useMachine(state.backend);   // back to the selected codebase's machine
+}
 
 function showSection(sec) {
   $$(".settings-nav a").forEach((a) => a.classList.toggle("on", a.dataset.sec === sec));
@@ -1745,9 +2486,12 @@ const shQuote = (s) => `'${String(s).split("'").join("'\\''")}'`;
 function openCommands(repo, partIds) {
   // Prefer the git URL when the codebase came from one (portable); else the absolute local path.
   const source = isGitUrl(repo.source) ? repo.source : repo.path;
-  const url = `codeviz://open?source=${encodeURIComponent(source)}`;
+  // A codebase on a dev box (D-035): the link names the box, so it reopens on the right machine.
+  const box = repo.backend && repo.backend !== "local" ? bOf(repo.backend) : null;
+  const where = box ? box.host : "";
+  const url = `codeviz://open?source=${encodeURIComponent(source)}${where ? `&backend=${encodeURIComponent(where)}` : ""}`;
   const cmd = `open "${url}"`;
-  const cli = `open -a Codeviz --args --open ${shQuote(source)}`;
+  const cli = `open -a Codeviz --args --open ${shQuote(source)}${where ? ` --backend ${shQuote(where)}` : ""}`;
   const parts = partIds.length
     ? `\nTop-level part ids: ${partIds.join(", ")} (append &path=<id> to open inside one, &sel=<id> to select it).` : "";
   const agent = `To show the user the architecture of ${repo.repo_name} as an interactive diagram, run:\n${cmd}${parts}`;
@@ -1759,11 +2503,11 @@ async function renderCodebases() {
   const box = $("#cbList");
   if (!state.repos.length) { box.innerHTML = `<p class="note">No codebases yet — add one from the repo menu.</p>`; return; }
   const tops = await Promise.all(state.repos.map((r) =>
-    api(`/api/repos/${r.id}/level?path=`).then((l) => l.result.parts.map((p) => p.id)).catch(() => [])));
+    api(`/api/repos/${r.id}/level?path=`, { backend: r.backend }).then((l) => l.result.parts.map((p) => p.id)).catch(() => [])));
   box.innerHTML = state.repos.map((r, i) => {
     const c = openCommands(r, tops[i]);
-    return `<div class="cb" data-id="${esc(r.id)}">
-      <div class="cb-head"><div><div class="cb-name">${esc(r.repo_name)}</div>
+    return `<div class="cb" data-id="${esc(r.id)}" data-b="${esc(r.backend)}">
+      <div class="cb-head"><div><div class="cb-name">${esc(r.repo_name)}${r.backend !== "local" ? ` <span class="host-badge">${esc(bLabel(r.backend))}</span>` : ""}</div>
         <div class="cb-path">${esc(isGitUrl(r.source) ? r.source : r.path)} · ${r.stats.modules.toLocaleString()} files</div></div>
         <button class="icon-btn sm cb-del" title="Remove from Codeviz (keeps the source)">${icon("trash")}</button></div>
       <div class="cmd"><code>${esc(c.cmd)}</code><button class="copy" data-copy="${esc(c.cmd)}" title="Copy">${icon("copy")}</button></div>
@@ -1780,10 +2524,10 @@ async function renderCodebases() {
   }).join("");
   $$(".copy", box).forEach((b) => b.onclick = () => copyText(b.dataset.copy, b));
   $$(".cb-del", box).forEach((b) => b.onclick = async () => {
-    const id = b.closest(".cb").dataset.id, r = state.repos.find((x) => x.id === id);
+    const id = b.closest(".cb").dataset.id, rb = b.closest(".cb").dataset.b, r = state.repos.find((x) => x.id === id && x.backend === rb);
     if (!confirm(`Remove ${r.repo_name} from Codeviz? Its diagrams and chats are deleted; the source folder is not touched.`)) return;
-    await api(`/api/repos/${id}`, { method: "DELETE" });
-    if (state.repo?.id === id) {
+    await api(`/api/repos/${id}`, { method: "DELETE", backend: rb });
+    if (state.repo?.id === id && state.backend === rb) {
       state.repo = null; clearDiagram(); closePanel(true);
       $("#repoName").textContent = "No codebase"; $("#crumbs").innerHTML = "";
     }
@@ -1806,7 +2550,7 @@ async function copyText(text, btn) {
 }
 
 async function renderPlugins(reload) {
-  const info = await api("/api/plugins");
+  const info = await api("/api/plugins", { backend: "local" });
   $("#plDir").textContent = info.dirs[0] || "(no plugins folder)";
   if (reload) await loadPresets();
   const box = $("#plList");
@@ -1843,15 +2587,24 @@ async function renderRecent() {
   const box = $("#recentList");
   if (!state.repo) { box.innerHTML = `<div class="muted pad">Open a codebase first.</div>`; return; }
   box.innerHTML = `<div class="muted pad">Loading…</div>`;
-  let chats;
+  let chats, comps = [];
   try { chats = await api(`/api/repos/${state.repo.id}/chats`); }
   catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
-  if (!chats.length) {
+  for (const b of [...new Set([state.backend, "local"])]) {
+    try { comps.push(...(await api("/api/comparisons", { backend: b })).filter((c) => c.chat_count && c.repos.includes(state.repo.id)).map((c) => ({ ...c, backend: b }))); }
+    catch { /* none */ }
+  }
+  const compHtml = comps.map((c) => `<button class="recent-item" data-cmp="${esc(c.id)}" data-cb="${esc(c.backend)}">
+      <span class="ri-top"><i class="ic" data-ic="compare"></i><span class="ri-title">${esc(c.names.join(" vs "))}</span>
+        <span class="cl-meta">${ago(c.chat_updated_at)}</span></span>
+      <span class="ri-q">${esc(c.last_user)}</span>
+      <span class="ri-meta">comparison · ${c.chat_count} question${c.chat_count === 1 ? "" : "s"}</span></button>`).join("");
+  if (!chats.length && !comps.length) {
     box.innerHTML = `<div class="muted pad">No conversations yet. Select a part and open <b>Chat</b>, or use <b>Ask</b>.</div>`;
     return;
   }
   const here = state.repoPanel ? "" : (state.sel ? partPath(state.sel) : null);
-  box.innerHTML = chats.map((c, i) => {
+  box.innerHTML = compHtml + chats.map((c, i) => {
     const title = c.names.length ? c.names.join(" › ") : "Whole codebase";
     const sub = !c.names.length && c.view_names.length ? `asked while viewing ${c.view_names.join(" › ")}` : "";
     return `<button class="recent-item${c.path === here ? " on" : ""}" data-i="${i}">
@@ -1861,7 +2614,8 @@ async function renderRecent() {
       <span class="ri-meta">${c.count} question${c.count === 1 ? "" : "s"}${sub ? ` · ${esc(sub)}` : ""}${c.missing ? " · this part is no longer in the diagram" : ""}</span></button>`;
   }).join("");
   hydrateIcons(box);
-  $$(".recent-item", box).forEach((b) => b.onclick = () => goToChat(chats[+b.dataset.i]));
+  $$(".recent-item[data-i]", box).forEach((b) => b.onclick = () => goToChat(chats[+b.dataset.i]));
+  $$(".recent-item[data-cmp]", box).forEach((b) => b.onclick = () => { closePopovers(); openComparisonById(b.dataset.cmp, { view: "chat" }, b.dataset.cb); });
 }
 
 async function goToChat(c) {
@@ -1945,7 +2699,7 @@ function wire() {
   $("#plReload").onclick = () => renderPlugins(true);
   $("#plGuideCopy").onclick = async () => {
     // Write the guide into the plugins folder, then copy a prompt that points an agent at it (D-019).
-    const { path } = await api("/api/plugins/guide", { method: "POST" });
+    const { path } = await api("/api/plugins/guide", { method: "POST", backend: "local" });
     copyText(`Build a Codeviz provider plugin for <the tool you want, e.g. our internal Codex CLI>. ` +
       `Follow the instructions in ${path} exactly, install the plugin in that folder, and run its test commands.`,
       $("#plGuideCopy"));
@@ -1973,14 +2727,17 @@ function wire() {
   });
   $$(".popover").forEach((p) => p.addEventListener("click", (e) => e.stopPropagation()));
   document.addEventListener("click", closePopovers);
-  $("#addForm").onsubmit = (e) => { e.preventDefault(); const v = $("#addInput").value.trim(); if (v) addRepo(v, $("#addStatus")); };
+  $("#addForm").onsubmit = (e) => { e.preventDefault(); const v = $("#addInput").value.trim(); if (v) addRepo(v, $("#addStatus"), $("#addWhere").value || "local"); };
+  $("#addWhere").onchange = syncWhere;
+  $("#heroWhere").onchange = syncWhere;
+  $("#pvMachine").onchange = (e) => useMachine(e.target.value);
   $("#heroForm").onsubmit = (e) => {
     e.preventDefault();
     const v = $("#heroInput").value.trim();
     if (!v) return;
     let st = $(".hero-card .status-line");
     if (!st) { st = document.createElement("div"); st.className = "status-line"; $(".hero-card").appendChild(st); }
-    addRepo(v, st);
+    addRepo(v, st, $("#heroWhere").value || "local");
   };
 
   // provider form
@@ -2013,6 +2770,7 @@ function wire() {
     if (!$("#settings").classList.contains("hidden")) return closeSettings();
     if (!$$(".popover").every((p) => p.classList.contains("hidden"))) return closePopovers();
     if (!$("#cvDefs").classList.contains("hidden")) return $("#cvDefs").classList.add("hidden");
+    if (cmp.open) return $("#cmpPanel").classList.contains("open") ? closeCmpPanel() : closeComparison();
     if (state.mode === "code") return closeCode();
     if (state.sel || state.repoPanel) return closePanel();
     if (state.trail.length) goUp(state.trail.length > 1 ? state.trail[state.trail.length - 2].path : "");
@@ -2022,9 +2780,12 @@ function wire() {
 (async function main() {
   wire();
   wireCode();
+  wireCompare();
   wireCaps();
   await loadConnection();
   if (state.conn.mode === "local") wireConnections(); else wireConnState();
+  await loadBackends();
+  wireBackends();
   await loadPresets();
   await loadRepos();
   addEventListener("hashchange", routeHash);
@@ -2032,8 +2793,9 @@ function wire() {
   const routed = await routeHash();
   if (want) openSettings(want);
   if (routed !== false) return;
-  const id = localStorage.getItem("codeviz.repo");
-  if (id && state.repos.some((r) => r.id === id)) await selectRepo(id);
-  else if (state.repos.length) await selectRepo(state.repos[0].id);
+  const saved = localStorage.getItem("codeviz.repo") || "";
+  const [sb, sid] = saved.includes("/") ? saved.split("/", 2) : ["local", saved];
+  if (sid && state.repos.some((r) => r.id === sid && r.backend === sb)) await selectRepo(sid, "", null, sb);
+  else if (state.repos.length) await selectRepo(state.repos[0].id, "", null, state.repos[0].backend);
   else $("#hero").classList.remove("hidden");
 })();

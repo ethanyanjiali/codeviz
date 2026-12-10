@@ -144,6 +144,29 @@ Requests (the `protocol` field echoes the version your manifest declares):
 {"protocol": "codeviz-provider/1.2", "op": "mcp_servers"}
 ```
 
+### Read-only command groups (protocol 1.2, D-035)
+
+Some tools an agent should use (an internal docs search, a code search) are command-line programs,
+not MCP servers. Declare them as named groups of command prefixes:
+
+```json
+"command_groups": [{"id": "docs-search", "label": "Internal docs search",
+                    "commands": ["mytool search docs", "mytool load doc"]}]
+```
+
+The user approves groups in Settings → Model (and, on a dev box, the connection must allow the id).
+Approved groups arrive as `capabilities.command_groups` (ids) and `capabilities.commands` (the
+prefixes). Let the agent run **only** those prefixes — for Claude Code-style CLIs,
+`--permission-mode dontAsk --allowedTools … "Bash(mytool search docs:*)"` — and keep general shell
+off unless `capabilities.shell` is true. Prefixes are matched literally, so `git -C x log` does not
+match `git log`; run the CLI in `workdir` if the commands need the repo (the example does). Ids:
+lowercase letters, digits, `-`, `_`; prefixes may not contain `; & | $ < > \``.
+
+In a **comparison chat** (D-034) the request also carries `"workdirs": ["/abs/base", "/abs/other", …]`
+(`workdir` is still the first). Give your agent read access to all of them if it can (e.g. one
+`--add-dir` per folder); the system prompt names each codebase, its folder and the tag to cite
+code with (`<key>:path:line`). Plugins that ignore `workdirs` still work, reading only the first.
+
 Responses:
 
 ```json
