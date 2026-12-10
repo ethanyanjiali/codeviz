@@ -96,6 +96,9 @@ agent), read-only command groups for plugins, symlink + MCP-parser fixes. E2E ri
 v0.9.1 published 2026-12-09: D-036 — indexer reads every package / stray .py file in the codebase (and
 nothing outside it); coverage guard (areas in the prompt, one revision round, "covers N%" in the
 pill); diagram versions (Regenerate keeps History) and Refresh code (freshness + re-index/pull).
+After 0.9.1 (unreleased, for 0.9.2): D-037 — `INDEXER_VERSION` (bump on indexing-rule changes!),
+auto/explicit Re-index, coverage vs the current index, past conversations (archive/restore),
+chats re-attached after regenerate, answers stamped with revision.
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

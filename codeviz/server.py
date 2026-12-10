@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
 from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
-from .indexer import analyze_repo, code_highlights, level_coverage, modules_in_scope
+from .indexer import INDEXER_VERSION, analyze_repo, code_highlights, level_coverage, modules_in_scope
 from .indexer.fs import Budget, vcs_revision
 from .jobs import JobManager
 from .llm import PRESETS, Provider, ProviderConfig, make_provider
@@ -65,6 +65,11 @@ class CompareChatIn(BaseModel):
     message: str
     row: str | None = None         # the matrix row the user has selected
     capabilities: dict = {}
+
+
+class RestoreIn(BaseModel):
+    path: str = ""
+    id: str
 
 
 class McpServersIn(BaseModel):
@@ -365,16 +370,19 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         rec = store.get_level_version(rid, path, version) if version else store.get_level(rid, path)
         if not rec:
             raise HTTPException(404, "level not generated yet" if not version else "no such version")
-        if "coverage" not in rec["meta"]:
-            # Levels made before D-036: measure their coverage now (not saved; cheap).
-            try:
-                index = store.index(rid)
-                chain = resolve_chain(rid, path) if path else []
-                scope = modules_in_scope(index, chain[-1].packages) if chain else None
-                parts = [p.get("packages") or [] for p in rec["result"].get("parts", [])]
-                rec = {**rec, "meta": {**rec["meta"], "coverage": level_coverage(index, parts, scope)}}
-            except (HTTPException, KeyError, ValueError):
-                pass
+        # Coverage against the CURRENT index (D-037): after a re-index, a diagram that leaves out
+        # newly found code says so. Older levels have none stored; newer keep theirs as
+        # `coverage_at_generation`. Cheap; not saved.
+        try:
+            index = store.index(rid)
+            chain = resolve_chain(rid, path) if path else []
+            scope = modules_in_scope(index, chain[-1].packages) if chain else None
+            parts = [p.get("packages") or [] for p in rec["result"].get("parts", [])]
+            gen = rec["meta"].get("coverage")
+            rec = {**rec, "meta": {**rec["meta"], "coverage": level_coverage(index, parts, scope),
+                                   **({"coverage_at_generation": gen} if gen else {})}}
+        except (HTTPException, KeyError, ValueError):
+            pass
         return {**rec, **({"version": version} if version else {})}
 
     @app.get("/api/repos/{rid}/level/versions")
@@ -390,8 +398,13 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         index = store.index(rid)
         now = vcs_revision(Path(index["repo"])) if Path(index["repo"]).is_dir() else None
         then = index.get("revision")
+        version = index.get("indexer_version") or 1
         return {"indexed": then, "current": now, "indexed_at": store.meta(rid).get("indexed_at"),
                 "changed": bool(now and then and now.get("id") != then.get("id")),
+                # D-037: made by an older indexer (or before versions were recorded): re-index to
+                # pick up what newer indexing rules find, even when the code itself is unchanged.
+                "indexer_outdated": version < INDEXER_VERSION, "indexer_version": version,
+                "current_indexer_version": INDEXER_VERSION, "files": index["stats"]["modules"],
                 "can_pull": bool(not remote and is_git_url(store.meta(rid).get("source") or ""))}
 
     @app.post("/api/repos/{rid}/refresh")
@@ -415,9 +428,29 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                     "files_before": before["stats"]["modules"], "files_after": after["stats"]["modules"]}
         return jobs.submit("refresh", "Refreshing code", work).to_dict()
 
+    def reattach_chats(rid: str, path: str, old_parts: list[dict], new_parts: list[dict], emit) -> None:
+        """After a regenerate (D-037): a part whose id changed keeps its conversation — moved to the
+        new part covering most of the same code. Unmatched ones stay readable as they are."""
+        index = store.index(rid)
+        new_ids = {p["id"] for p in new_parts}
+        scopes = {p["id"]: modules_in_scope(index, p.get("packages") or []) for p in new_parts}
+        prefix = f"{path}/" if path else ""
+        for op in old_parts:
+            if op["id"] in new_ids:
+                continue
+            old_path = prefix + op["id"]
+            if not store.get_chat(rid, old_path)["messages"]:
+                continue
+            old_scope = modules_in_scope(index, op.get("packages") or [])
+            best = max(new_parts, key=lambda p: len(scopes[p["id"]] & old_scope), default=None)
+            if best and old_scope and len(scopes[best["id"]] & old_scope) >= 0.5 * len(old_scope):
+                store.move_chat(rid, old_path, prefix + best["id"])
+                emit(f"Moved the conversation about {op['name']} to {best['name']}.")
+
     def build_level(rid: str, path: str, chain: list[Part], parent: Level | None, cfg: ProviderConfig, emit) -> dict:
         """Generate, verify and save one diagram level (used by the level endpoint and comparisons)."""
         provider = provider_factory(cfg)
+        previous = store.get_level(rid, path)
         level = generate_level(provider, store.index(rid), chain, emit, parent=parent)
         meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
                 "revision": store.index(rid).get("revision")}     # what code it describes (D-030)
@@ -431,7 +464,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             index, level.model_dump(), lambda p: modules_in_scope(index, p.get("packages") or []))
         scope = modules_in_scope(index, chain[-1].packages) if chain else None
         meta["coverage"] = level_coverage(index, [p.packages for p in level.parts], scope)   # D-036
-        return store.save_level(rid, path, meta, result)
+        saved = store.save_level(rid, path, meta, result)
+        if previous:
+            reattach_chats(rid, path, previous["result"].get("parts", []), result.get("parts", []), emit)
+        return saved
 
     @app.post("/api/repos/{rid}/level")
     def make_level(rid: str, body: LevelIn):
@@ -670,8 +706,18 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     @app.delete("/api/comparisons/{cid}/chat")
     def reset_comparison_chat(cid: str):
         need_comparison(cid)
-        store.save_comparison_chat(cid, [])
+        store.archive_comparison_chat(cid)
         return {"ok": True}
+
+    @app.get("/api/comparisons/{cid}/chat/archive")
+    def comparison_chat_archive(cid: str, id: str = ""):
+        need_comparison(cid)
+        if not id:
+            return store.comparison_chat_archive(cid)
+        rec = store.get_archived_comparison_chat(cid, id)
+        if rec is None:
+            raise HTTPException(404, "no such conversation")
+        return rec
 
     @app.post("/api/comparisons/{cid}/chat")
     def comparison_chat(cid: str, body: CompareChatIn):
@@ -736,9 +782,28 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
     @app.delete("/api/repos/{rid}/chat")
     def reset_chat(rid: str, path: str):
+        """New conversation: the current one moves to Past conversations (D-037)."""
         need_repo(rid)
-        store.delete_chat(rid, path)
-        return {"ok": True}
+        return {"ok": True, "archived": store.archive_chat(rid, path)}
+
+    @app.get("/api/repos/{rid}/chat/archive")
+    def chat_archive(rid: str, path: str, id: str = ""):
+        """Past conversations of a part (list), or one of them (`id`)."""
+        need_repo(rid)
+        if not id:
+            return store.chat_archive(rid, path)
+        rec = store.get_archived_chat(rid, path, id)
+        if rec is None:
+            raise HTTPException(404, "no such conversation")
+        return rec
+
+    @app.post("/api/repos/{rid}/chat/restore")
+    def chat_restore(rid: str, body: "RestoreIn"):
+        need_repo(rid)
+        rec = store.restore_chat(rid, body.path, body.id)
+        if rec is None:
+            raise HTTPException(404, "no such conversation")
+        return rec
 
     @app.post("/api/repos/{rid}/chat")
     def chat(rid: str, body: ChatIn):
@@ -773,8 +838,13 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 used.append("commands: " + ", ".join(agent_caps["command_groups"]))
             if agent_caps.get("mcp_servers"):
                 used = [f"mcp: {', '.join(agent_caps['mcp_servers'])}" if k == "mcp" else k for k in used]
+            rev = (store.index(rid).get("revision") or {}).get("id")
+            lvl = store.get_level(rid, body.path.rpartition("/")[0] if body.path else (body.view or ""))
             msgs = [*history, {"role": "assistant", "content": reply, "model": model,
-                               **({"capabilities": used} if used else {})}]
+                               **({"capabilities": used} if used else {}),
+                               # what the answer was about (D-037): code revision + diagram version
+                               **({"revision": rev} if rev else {}),
+                               **({"level_at": lvl["meta"].get("created_at")} if lvl else {})}]
             return store.save_chat(rid, body.path, msgs, provider_meta(cfg))
         title = chain[-1].name if chain else store.index(rid)["repo_name"]
         return jobs.submit("chat", title, work).to_dict()

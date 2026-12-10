@@ -6,6 +6,43 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-037 · 2026-12-09 · Re-index when the indexer changes; past conversations; chats follow renamed parts
+**Decision:**
+- **Indexer version.** Every index records `indexer_version` (`INDEXER_VERSION`, now 2 = D-036).
+  Bump it whenever indexing rules change in a way that finds different code; indexes without the
+  field count as version 1. `GET /freshness` reports `indexer_outdated`.
+  - The pill says "indexed by an older version of Codeviz" with **Re-index**.
+  - Codebases under 5,000 files are re-indexed automatically when opened ("Re-read the code: 14 →
+    38 files…"). Bigger ones wait for the click, and indexing budgets still apply.
+  - **Re-index** is always available, from the History popover and Settings → Codebases.
+  - **Regenerate** checks first and offers "Re-index first, then regenerate", so it never silently
+    reuses an outdated index.
+- **Coverage against the current index.** `GET /level` always recomputes `coverage` against the
+  current index and keeps the stored one as `coverage_at_generation`, so after a re-index a diagram
+  that leaves out newly found code says so.
+- **Past conversations.** "New conversation" moves the current thread into
+  `chats/archive/<key>/<id>.json` instead of deleting it.
+  - The Chat tab lists past conversations; each opens read-only, with "Continue this conversation"
+    (the open one is archived in exchange).
+  - Comparison chats are archived the same way (view only).
+  - Routes: `DELETE /chat` (archives), `GET /chat/archive?path=[&id=]`, `POST /chat/restore`,
+    `GET /api/comparisons/{cid}/chat/archive`.
+- **Chats follow renamed parts.** After a regenerate, a conversation whose part id disappeared moves
+  to the new part covering at least half of the same code (`moved_from` in its meta). If that part
+  already has a conversation, the moved one goes into its archive. Unmatched conversations open
+  read-only from Recent conversations.
+- **Answers are stamped** with the code revision (`revision`) and the diagram version (`level_at`)
+  they were made against; the UI notes "answered at abc123; the code has changed since".
+
+**Why:** on a remote box, a codebase indexed by a pre-D-036 bundle kept its 14-module index (the
+new indexer finds 38); Regenerate reused it, and Refresh code only appeared when the VCS revision
+moved, so the only way out was deleting the codebase. Also requested: seeing earlier conversations,
+and chats that survive regeneration.
+**Implications:**
+- Indexes, diagrams and chats from older versions load unchanged.
+- Old indexes are flagged once, and small ones re-read automatically.
+- Chat files gain an `archive/` folder.
+
 ## D-036 · 2026-12-09 · Read the whole codebase, say when a diagram doesn't, and regenerate as code evolves
 **Decision:**
 - **Indexer fixes** (one diagram left out a folder holding about half the code):

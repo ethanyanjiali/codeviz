@@ -668,6 +668,9 @@ async function selectRepo(id, path = "", sel = null, backend = null) {
     if (state.repo?.id !== id) return;
     state.fresh = f;
     if (state.level) renderMeta(state.level.meta);
+    // D-037: an index made by an older indexer is re-read automatically when it's small; big
+    // codebases get the Re-index button in the pill instead (indexing budgets still apply).
+    if (f.indexer_outdated && f.files < AUTO_REINDEX_FILES) refreshCode({ quiet: true });
   }).catch(() => {});
   localStorage.setItem("codeviz.repo", b === "local" ? id : `${b}/${id}`);
   $("#repoName").innerHTML = esc(state.repo.repo_name) + (b !== "local" ? ` <span class="host-badge">${esc(bLabel(b))}</span>` : "");
@@ -923,11 +926,12 @@ function renderMeta(meta) {
   const warn = [];
   if (moved) warn.push(`made at ${then.slice(0, 8)}; the code is now at ${now.slice(0, 8)}`);
   if (low) warn.push(`leaves out ${cov.missing.slice(0, 3).map((x) => `${x.key.split(/[./]/).pop()} (${pct(x.share)})`).join(", ")}`);
-  const fresh = state.fresh?.changed && !moved;
+  const outdated = state.fresh?.indexer_outdated;
+  const fresh = (state.fresh?.changed && !moved) || outdated;
   el.innerHTML = `${old ? `<span class="lm-old">Older version</span>` : ""}
     <span class="lm-text">Mapped by ${esc(meta.model)} · ${esc(ago(meta.created_at))}${cov ? ` · covers ${pct(cov.covered)} of the code` : ""}</span>
     ${warn.length ? `<span class="lm-warn">${esc(warn.join(" · "))}</span>` : ""}
-    ${fresh ? `<span class="lm-warn">the code changed since it was indexed</span><button class="lm-btn" id="lmRefresh">Refresh code</button>` : ""}
+    ${fresh ? `<span class="lm-warn">${outdated ? "indexed by an older version of Codeviz" : "the code changed since it was indexed"}</span><button class="lm-btn primary" id="lmRefresh">${outdated ? "Re-index" : "Refresh code"}</button>` : ""}
     ${old ? `<button class="lm-btn primary" id="lmCurrent">Back to current</button>`
       : `<button class="lm-btn${moved || low ? " primary" : ""}" id="lmRegen" title="Map this level again from the current code; this version is kept in History">Regenerate</button>`}
     <button class="lm-btn" id="lmHistory" title="Earlier versions of this diagram">History</button>`;
@@ -941,25 +945,41 @@ function renderMeta(meta) {
   $("#lmHistory").onclick = (e) => { e.stopPropagation(); toggleHistory(); };
 }
 
-function regenerateLevel() {
+const AUTO_REINDEX_FILES = 5000;
+
+async function regenerateLevel() {
   const name = state.trail.length ? state.trail[state.trail.length - 1].name : state.repo.repo_name;
+  // D-037: never regenerate silently from an index made by an older indexer or older code.
+  if (state.fresh?.indexer_outdated || state.fresh?.changed) {
+    const why = state.fresh.indexer_outdated ? "was made by an older version of Codeviz, which may have missed code"
+      : "is older than the code";
+    if (!confirm(`The code index for ${state.repo.repo_name} ${why}.\n\nRe-index first, then regenerate ${name}? (Your diagrams and chats are kept.)`)) return;
+    if (!(await refreshCode())) return;
+    openLevel(state.path, { force: true });
+    return;
+  }
   if (!confirm(`Map ${name} again from the current code with ${$("#modelName").textContent}?\n\n`
     + "This version stays available under History. Deeper levels keep their current diagrams until you regenerate them.")) return;
   openLevel(state.path, { force: true });
 }
 
-async function refreshCode() {
+async function refreshCode({ quiet = false } = {}) {
   const btn = $("#lmRefresh");
-  if (btn) { btn.disabled = true; btn.textContent = "Refreshing…"; }
+  if (btn) { btn.disabled = true; btn.textContent = "Re-reading…"; }
   try {
     const res = await waitJob(await api(`/api/repos/${state.repo.id}/refresh`, { method: "POST" }), (log) => {
       if (btn && log.length) btn.textContent = log[log.length - 1].slice(0, 60);
     });
     state.repo = { ...(await api(`/api/repos/${state.repo.id}`)), backend: state.backend };
     state.fresh = await api(`/api/repos/${state.repo.id}/freshness`).catch(() => null);
-    toast(res.changed ? `Re-read the code: ${res.files_after.toLocaleString()} files. Regenerate the diagrams you want updated.` : "The code hasn't changed since it was last read.");
+    const more = res.files_after !== res.files_before ? `${res.files_before.toLocaleString()} → ${res.files_after.toLocaleString()} files` : `${res.files_after.toLocaleString()} files`;
+    if (res.changed || !quiet) toast(res.changed ? `Re-read the code: ${more}. Regenerate the diagrams you want updated.` : "The code hasn't changed since it was last read.");
+    if (state.level) {                                // coverage is measured against the new index
+      try { state.level = await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(state.path)}`); } catch { /* keep */ }
+    }
     renderMeta(state.level?.meta);
-  } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = "Refresh code"; } }
+    return true;
+  } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = "Re-index"; } return false; }
 }
 
 async function toggleHistory() {
@@ -980,7 +1000,9 @@ async function toggleHistory() {
   const latest = cur || (await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(state.path)}`).catch(() => null))?.meta;
   pop.innerHTML = `<div class="pop-title">Versions of this diagram</div>`
     + (latest ? row(latest, true) : "") + (versions.length ? versions.map((v) => row(v, false)).join("")
-      : `<p class="note">Older versions appear here after you regenerate. Each keeps the code revision it was made from.</p>`);
+      : `<p class="note">Older versions appear here after you regenerate. Each keeps the code revision it was made from.</p>`)
+    + `<div class="hv-foot"><button class="btn sm ghost" id="hvReindex" title="Read the codebase again (diagrams and chats are kept)">Re-index the code</button></div>`;
+  $("#hvReindex").onclick = () => { pop.classList.add("hidden"); refreshCode(); };
   $$(".hv", pop).forEach((b) => b.onclick = () => { pop.classList.add("hidden"); openLevel(state.path, { version: b.dataset.v || null }); });
 }
 function ago(ts) {
@@ -1433,9 +1455,40 @@ async function linkifyChat(box) {
     ...(state.repoPanel || !state.sel ? {} : { part: state.sel, level: state.path }) }));
 }
 
+// Answers are stamped with the code revision they were about (D-037); say when it has moved on.
+const stampNote = (m) => {
+  const now = state.repo?.revision?.id;
+  return m.revision && now && m.revision !== now ? ` · answered at ${m.revision.slice(0, 8)}; the code has changed since` : "";
+};
 const msgHtml = (m) => m.role === "user"
   ? `${m.view ? `<div class="msg-view">asked while viewing ${esc(m.view.split("/").join(" › "))}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`
-  : `<div class="msg bot">${md(m.content)}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
+  : `<div class="msg bot">${md(m.content)}${m.capabilities?.length || stampNote(m) ? `<div class="msg-caps">${m.capabilities?.length ? `used ${esc(m.capabilities.join(" · "))}` : ""}${esc(stampNote(m))}</div>` : ""}</div>`;
+
+// A conversation shown read-only (a past one, or one whose part left the diagram), with actions.
+function showThread(box, messages, banner, actions = []) {
+  box.innerHTML = `<div class="thread-banner">${banner}<span class="tb-acts">${actions.map((x, i) => `<button class="btn sm${i ? " ghost" : ""}" data-i="${i}">${esc(x.label)}</button>`).join("")}</span></div>`
+    + messages.map(msgHtml).join("");
+  $$(".thread-banner button", box).forEach((b) => b.onclick = actions[+b.dataset.i].run);
+  box.scrollTop = 0;
+}
+
+async function togglePastChats(anchor, { list, open, label }) {
+  let pop = $("#pastPop");
+  if (pop && !pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
+  if (!pop) { pop = document.createElement("div"); pop.id = "pastPop"; pop.className = "popover glass history-pop hidden"; document.body.appendChild(pop); pop.onclick = (e) => e.stopPropagation(); }
+  closePopovers();
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = `${Math.max(16, r.right - 340)}px`; pop.style.top = `${r.bottom + 8}px`; pop.style.bottom = "auto";
+  pop.innerHTML = `<div class="pop-title">Past conversations · ${esc(label)}</div><div class="muted pad">Loading…</div>`;
+  pop.classList.remove("hidden");
+  let past = [];
+  try { past = await list(); } catch { /* none */ }
+  pop.innerHTML = `<div class="pop-title">Past conversations · ${esc(label)}</div>` + (past.length ? past.map((c) => `<button class="hv" data-id="${esc(c.id)}">
+      <span class="hv-top"><b>${esc(c.first_user || "(empty)")}</b></span>
+      <span class="hv-sub">${c.count} question${c.count === 1 ? "" : "s"} · ${esc(c.updated_at ? ago(c.updated_at) : "")}</span></button>`).join("")
+    : `<p class="note">"New conversation" keeps the old one here.</p>`);
+  $$(".hv", pop).forEach((b) => b.onclick = () => { pop.classList.add("hidden"); open(b.dataset.id); });
+}
 
 async function sendChat(text) {
   text = text.trim();
@@ -2381,7 +2434,26 @@ function wireCompare() {
   $("#cpReset").onclick = async () => {
     if (cmp.busy || !cmp.rec) return;
     await api(`/api/comparisons/${cmp.rec.meta.id}/chat`, { method: "DELETE", backend: cmp.backend });
+    toast("Started a new conversation; the previous one is under Past conversations.");
     loadCmpChat();
+  };
+  $("#cpPast").onclick = (e) => {
+    e.stopPropagation();
+    if (!cmp.rec) return;
+    const cid = cmp.rec.meta.id, b = cmp.backend;
+    togglePastChats($("#cpPast"), {
+      label: cmp.rec.repos.map((r) => r.name).join(" vs "),
+      list: () => api(`/api/comparisons/${cid}/chat/archive`, { backend: b }),
+      open: async (aid) => {
+        const rec = await api(`/api/comparisons/${cid}/chat/archive?id=${aid}`, { backend: b });
+        const when = rec.meta?.updated_at ? new Date(rec.meta.updated_at * 1000).toLocaleString() : "earlier";
+        const box = $("#cpMsgs");
+        box.innerHTML = `<div class="thread-banner">Past conversation from ${esc(when)} · read-only<span class="tb-acts"><button class="btn sm" id="cpPastBack">Back</button></span></div>`
+          + rec.messages.map(cmpMsgHtml).join("");
+        $("#cpPastBack").onclick = loadCmpChat;
+        linkifyCompareChat(box);
+      },
+    });
   };
 }
 
@@ -2579,7 +2651,8 @@ async function renderCodebases() {
     return `<div class="cb" data-id="${esc(r.id)}" data-b="${esc(r.backend)}">
       <div class="cb-head"><div><div class="cb-name">${esc(r.repo_name)}${r.backend !== "local" ? ` <span class="host-badge">${esc(bLabel(r.backend))}</span>` : ""}</div>
         <div class="cb-path">${esc(isGitUrl(r.source) ? r.source : r.path)} · ${r.stats.modules.toLocaleString()} files</div></div>
-        <button class="icon-btn sm cb-del" title="Remove from Codeviz (keeps the source)">${icon("trash")}</button></div>
+        <span class="cb-acts"><button class="btn sm ghost cb-reindex" title="Read the codebase again; diagrams and chats are kept">Re-index</button>
+        <button class="icon-btn sm cb-del" title="Remove from Codeviz (keeps the source)">${icon("trash")}</button></span></div>
       <div class="cmd"><code>${esc(c.cmd)}</code><button class="copy" data-copy="${esc(c.cmd)}" title="Copy">${icon("copy")}</button></div>
       <details class="cb-more"><summary>More ways to open</summary>
         <div class="cmd-label">Command line</div>
@@ -2593,6 +2666,18 @@ async function renderCodebases() {
     </div>`;
   }).join("");
   $$(".copy", box).forEach((b) => b.onclick = () => copyText(b.dataset.copy, b));
+  $$(".cb-reindex", box).forEach((b) => b.onclick = async () => {
+    const cb = b.closest(".cb"), id = cb.dataset.id, rb = cb.dataset.b;
+    b.disabled = true; b.textContent = "Re-reading…";
+    try {
+      const res = await waitJob(await api(`/api/repos/${id}/refresh`, { method: "POST", backend: rb }), () => {}, rb);
+      b.textContent = `${res.files_before.toLocaleString()} → ${res.files_after.toLocaleString()} files`;
+      if (state.repo?.id === id && state.backend === rb) {
+        state.repo = { ...(await api(`/api/repos/${id}`)), backend: rb };
+        state.fresh = await api(`/api/repos/${id}/freshness`).catch(() => null);
+      }
+    } catch (e) { b.disabled = false; b.textContent = "Re-index"; toast(e.message); }
+  });
   $$(".cb-del", box).forEach((b) => b.onclick = async () => {
     const id = b.closest(".cb").dataset.id, rb = b.closest(".cb").dataset.b, r = state.repos.find((x) => x.id === id && x.backend === rb);
     if (!confirm(`Remove ${r.repo_name} from Codeviz? Its diagrams and chats are deleted; the source folder is not touched.`)) return;
@@ -2698,8 +2783,13 @@ async function goToChat(c) {
     return;
   }
   const ids = c.path.split("/"), sel = ids.pop(), level = ids.join("/");
-  if (c.missing) {                                // regenerated since: show where it was
-    await selectRepo(state.repo.id, level);
+  if (c.missing) {                                // its part left the diagram: show the chat read-only (D-037)
+    await selectRepo(state.repo.id, level, null, state.backend);
+    openRepoPanel("chat");
+    const rec = await api(`/api/repos/${state.repo.id}/chat?path=${encodeURIComponent(c.path)}`);
+    showThread($("#msgs"), rec.messages, `About <b>${esc(c.names.join(" › "))}</b>, which is no longer in the diagram · read-only`,
+      [{ label: "Back to the codebase chat", run: () => loadChat("") }]);
+    linkifyChat($("#msgs"));
     return;
   }
   if (level === state.path && partById(sel)) { selectPart(sel); return; }
@@ -2832,8 +2922,29 @@ function wire() {
   $("#chatReset").onclick = async () => {
     const path = panelKey();
     if (path === null || state.chatBusy[path]) return;
-    await api(`/api/repos/${state.repo.id}/chat?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+    const r = await api(`/api/repos/${state.repo.id}/chat?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+    if (r.archived) toast("Started a new conversation; the previous one is under Past conversations.");
     loadChat(path);
+  };
+  $("#chatPast").onclick = (e) => {
+    e.stopPropagation();
+    const path = panelKey();
+    if (path === null) return;
+    const label = path ? (partById(state.sel)?.name || path) : "whole codebase";
+    togglePastChats($("#chatPast"), {
+      label,
+      list: () => api(`/api/repos/${state.repo.id}/chat/archive?path=${encodeURIComponent(path)}`),
+      open: async (aid) => {
+        const rec = await api(`/api/repos/${state.repo.id}/chat/archive?path=${encodeURIComponent(path)}&id=${aid}`);
+        const when = rec.meta?.updated_at ? new Date(rec.meta.updated_at * 1000).toLocaleString() : "earlier";
+        showThread($("#msgs"), rec.messages, `Past conversation from ${esc(when)} · read-only`, [
+          { label: "Continue this conversation", run: async () => {
+            await api(`/api/repos/${state.repo.id}/chat/restore`, { method: "POST", body: { path, id: aid } });
+            toast("Restored; the conversation you had open is now under Past conversations."); loadChat(path); } },
+          { label: "Back", run: () => loadChat(path) }]);
+        linkifyChat($("#msgs"));
+      },
+    });
   };
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || e.target.closest("textarea, input")) return;
