@@ -17,5 +17,16 @@
     "sonnet"
   ],
   "note": "Template: wraps the `claude` CLI. Copy this folder and change CLI in adapter.py to wrap an internal Codex / Claude Code build.",
-  "mcp_allowlist": true
+  "mcp_allowlist": true,
+  "command_groups": [
+    {
+      "id": "git-history",
+      "label": "Git history (read-only)",
+      "commands": [
+        "git log",
+        "git show",
+        "git blame"
+      ]
+    }
+  ]
 }

@@ -3,13 +3,16 @@
 // Starts the Python backend (`uv run codeviz --port <free port>`) from the project folder,
 // waits until it answers, and shows the web UI in a native window. Also the entry point for
 // integrations (docs/INTEGRATION.md):
-//   - URL scheme:  codeviz://open?source=<path or git URL>[&path=<level>][&sel=<part>]
-//   - CLI args:    Codeviz --open <path or git URL> [--path <level>] [--select <part>]
+//   - URL scheme:  codeviz://open?source=<path or git URL>[&path=<level>][&sel=<part>][&backend=<box>]
+//   - CLI args:    Codeviz --open <path or git URL> [--path <level>] [--select <part>] [--backend <box>]
+// One window shows codebases from this Mac and every connected dev box (D-035): the page loads from
+// the app-owned origin codeviz-app://app, and main routes `/b/<backend>/api/...` to that box's
+// tunnel (adding its token) and everything else to the local backend. Tokens never reach the page.
 //   - Discovery:   <userData>/server.json = {url, port, pid, api} while the app runs
 // A second launch hands its request to the running instance (single-instance lock).
 "use strict";
 
-const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain, session } = require("electron");
+const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain, session, protocol, net: enet } = require("electron");
 const { spawn, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
@@ -39,6 +42,10 @@ const DISCOVERY = path.join(DATA_DIR, "server.json");
 
 let backend = null;
 let baseUrl = null;
+const APP_SCHEME = "codeviz-app";
+const APP_ORIGIN = `${APP_SCHEME}://app`;               // fixed origin: page settings survive restarts
+protocol.registerSchemesAsPrivileged([{ scheme: APP_SCHEME,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 let win = null;
 let pendingOpen = null;                                     // open request received before the UI was ready
 
@@ -54,7 +61,7 @@ function parseArgs(argv) {
   const i = argv.indexOf("--open");
   if (i < 0 || !argv[i + 1]) return null;
   const get = (flag) => { const j = argv.indexOf(flag); return j >= 0 ? argv[j + 1] : ""; };
-  return { source: argv[i + 1], path: get("--path"), sel: get("--select") };
+  return { source: argv[i + 1], path: get("--path"), sel: get("--select"), backend: get("--backend") };
 }
 
 function parseUrl(url) {
@@ -63,7 +70,8 @@ function parseUrl(url) {
     if (u.protocol !== "codeviz:") return null;
     const q = u.searchParams;
     if ((u.hostname || u.pathname.replace(/^\/+/, "")) !== "open" || !q.get("source")) return null;
-    return { source: q.get("source"), path: q.get("path") || "", sel: q.get("sel") || q.get("select") || "" };
+    return { source: q.get("source"), path: q.get("path") || "", sel: q.get("sel") || q.get("select") || "",
+      backend: q.get("backend") || "" };
   } catch { return null; }
 }
 
@@ -71,6 +79,10 @@ function hashFor(req) {
   const q = new URLSearchParams({ open: req.source });
   if (req.path) q.set("path", req.path);
   if (req.sel) q.set("sel", req.sel);
+  if (req.backend) {                                       // a connection id, host or name
+    const c = readConns().find((x) => x.id === req.backend || x.host === req.backend || x.name === req.backend);
+    q.set("backend", c ? c.id : req.backend);
+  }
   return `#${q}`;
 }
 
@@ -79,7 +91,7 @@ function handleOpen(req) {
   if (!win || !baseUrl) { pendingOpen = req; return; }
   if (win.isMinimized()) win.restore();
   win.show(); win.focus();
-  win.loadURL(baseUrl + hashFor(req));                      // same page + new hash -> UI's hashchange router
+  win.loadURL(`${APP_ORIGIN}/${hashFor(req)}`);           // same page + new hash -> UI's hashchange router
 }
 
 // ------------------------------------------------------------ backend
@@ -270,6 +282,17 @@ function signInTerminal(host, cp) {
   spawn("/usr/bin/open", ["-a", "Terminal", file], { detached: true, stdio: "ignore" }).unref();
 }
 
+// The remote session an IPC message is about: the box's own window that sent it, or (main window)
+// the backend id it names. Returns [id, session] only when connected.
+function sessionFor(e, backendId = null) {
+  for (const entry of remoteSessions) {
+    const [id, s] = entry;
+    if (s.state !== "connected") continue;
+    if (backendId ? id === backendId : (s.win && !s.win.isDestroyed() && s.win.webContents === e.sender)) return entry;
+  }
+  return null;
+}
+
 function remoteIo(progress) {
   const uvBin = app.isPackaged && fs.existsSync(BUNDLED_UV) ? BUNDLED_UV : "uv";
   return {
@@ -295,7 +318,8 @@ function progressTo(sender, id) {
   return (line) => {
     if (sender && !sender.isDestroyed()) sender.send("codeviz:conn-progress", { id, line });
     const s = remoteSessions.get(id);
-    if (s?.reconnecting && !s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state: "reconnecting", note: line });
+    if (s?.reconnecting && s.win && !s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state: "reconnecting", note: line });
+    if (s?.reconnecting || s?.state === "connecting") for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send("codeviz:conn-progress", { id, line });
   };
 }
 
@@ -308,21 +332,114 @@ function authorize(conn, id) {
   });
 }
 
-async function openRemote(id, progress) {   // progress: see progressTo
+// ---- backends (D-035): one registry of dev-box connections used by the main window (through
+// the codeviz-app:// router) and, optionally, by a box's own window.
+//   remoteSessions: id -> { conn, state: connecting|connected|reconnecting|signed-out|offline,
+//                           error, win (own window or null), closing, reconnecting }
+function backendList() {
+  return [{ id: "local", label: "This Mac", kind: "local", state: baseUrl ? "connected" : "connecting" },
+    ...readConns().map((c) => {
+      const s = remoteSessions.get(c.id);
+      return { ...c, id: c.id, label: c.name || c.host, kind: "remote", state: s?.state || "offline",
+        error: s?.error || null, window: !!(s?.win && !s.win.isDestroyed()) };
+    })];
+}
+
+function broadcast() {
+  const list = backendList();
+  for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send("codeviz:backends", list);
+}
+
+function setState(s, id, state, error = null) {
+  s.state = state; s.error = error;
+  broadcast();
+  if (s.win && !s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state, ...(error || {}) });
+}
+
+const errInfo = (e) => ({ title: e.title || e.message, hint: e.hint || "", kind: e.kind || "", detail: e.detail || "" });
+
+async function connectBackend(id, progress = () => {}) {
   const saved = readConns().find((c) => c.id === id);
   if (!saved) throw new remote.RemoteError("Unknown connection");
-  const existing = remoteSessions.get(id);
-  if (existing?.win && !existing.win.isDestroyed()) { existing.win.focus(); return { focused: true }; }
-  const conn = new remote.Connection(saved, remoteIo(progress));
-  const r = await conn.connect();
-  authorize(conn, id);
-  const w = createWindow({ partition: `remote-${id}`, title: `Codeviz — ${saved.name || saved.host}`, allowed: () => conn.url });
-  const s = { conn, win: w, closing: false };
+  let s = remoteSessions.get(id);
+  if (s?.state === "connected") return s;
+  if (s?.connecting) return s.connecting;
+  s = s || { win: null };
+  s.closing = false;
   remoteSessions.set(id, s);
-  w.loadURL(r.url);
-  watchTunnel(s, id);
-  w.on("closed", () => { s.closing = true; conn.close(); remoteSessions.delete(id); dlog(`remote ${id}: window closed, tunnel stopped (backend keeps running)`); });
-  return { url: r.url };
+  setState(s, id, "connecting");
+  s.connecting = (async () => {
+    try {
+      const conn = new remote.Connection(saved, remoteIo(progress));
+      await conn.connect();
+      s.conn = conn;
+      writeConns(readConns().map((c) => (c.id === id ? { ...c, last_connected: new Date().toISOString() } : c)));
+      setState(s, id, "connected");
+      watchTunnel(s, id);
+      return s;
+    } catch (e) {
+      setState(s, id, ["second_factor", "host_key", "key_rejected"].includes(e.kind) ? "signed-out" : "offline", errInfo(e));
+      throw e;
+    } finally { s.connecting = null; }
+  })();
+  return s.connecting;
+}
+
+function disconnectBackend(id) {
+  const s = remoteSessions.get(id);
+  if (!s) return;
+  s.closing = true;
+  if (s.conn) s.conn.close();
+  if (s.win && !s.win.isDestroyed()) s.win.close();
+  s.win = null;
+  setState(s, id, "offline");
+  dlog(`remote ${id}: disconnected (the backend keeps running on the box)`);
+}
+
+// One window per box (the D-030 way), kept as an option.
+async function openRemoteWindow(id, progress) {
+  const s = await connectBackend(id, progress);
+  if (s.win && !s.win.isDestroyed()) { s.win.focus(); return { focused: true }; }
+  const saved = readConns().find((c) => c.id === id);
+  authorize(s.conn, id);
+  const w = createWindow({ partition: `remote-${id}`, title: `Codeviz — ${saved.name || saved.host}`, allowed: () => s.conn.url });
+  s.win = w;
+  w.loadURL(s.conn.url);
+  w.on("closed", () => { s.win = null; broadcast(); });
+  broadcast();
+  return { url: s.conn.url };
+}
+
+// codeviz-app:// router: `/b/<backend>/...` -> that box (token added here), anything else -> local.
+async function routeRequest(req) {
+  const u = new URL(req.url);
+  const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  if (u.host !== "app") return json(404, { detail: "not found" });
+  const headers = new Headers(req.headers);
+  headers.delete("x-codeviz-token");                      // the page never supplies tokens
+  headers.delete("origin");
+  let target;
+  const m = /^\/b\/([a-z0-9-]{1,40})(\/.*)$/i.exec(u.pathname);
+  if (m) {
+    const c = readConns().find((x) => x.id === m[1]);
+    const s = remoteSessions.get(m[1]);
+    if (!c) return json(404, { detail: "Unknown dev box", error_info: { kind: "backend_unknown", title: "Unknown dev box", hint: "It may have been removed in Settings → Connections." } });
+    if (s?.state !== "connected" || !s.conn) {
+      const signedOut = s?.state === "signed-out";
+      const title = signedOut ? `Signed out of ${c.name || c.host}` : `${c.name || c.host} isn't connected`;
+      return json(503, { detail: title, error_info: { kind: "backend_offline", backend: c.id, state: s?.state || "offline", title,
+        hint: signedOut ? "Sign in again to continue." : "Connect to it to continue; codebases on this Mac keep working." } });
+    }
+    target = s.conn.url + m[2] + u.search;
+    headers.set("X-Codeviz-Token", s.conn.token);
+  } else {
+    if (!baseUrl) return json(503, { detail: "Starting…" });
+    target = baseUrl + u.pathname + u.search;
+  }
+  const init = { method: req.method, headers };
+  if (!["GET", "HEAD"].includes(req.method)) { init.body = await req.arrayBuffer(); }
+  try { return await enet.fetch(target, init); }
+  catch (e) { return json(502, { detail: `Couldn't reach the backend: ${e.message}`, error_info: { kind: "backend_offline", backend: m ? m[1] : "local", title: "Couldn't reach the backend", hint: "" } }); }
 }
 
 function watchTunnel(s, id) {
@@ -335,13 +452,12 @@ function watchTunnel(s, id) {
 }
 
 // Retries with backoff. A box that needs a passcode gets one Terminal sign-in per attempt (the
-// attempt waits for it); if that sign-in isn't finished, the loop stops and the window offers
-// "Sign in again" instead of opening Terminal windows forever.
+// attempt waits for it); if that sign-in isn't finished, the loop stops at "signed-out" and the UI
+// offers "Sign in again" instead of opening Terminal windows forever.
 async function reconnectLoop(s, id) {
   if (s.reconnecting) return;
   s.reconnecting = true;
-  const tell = (state, extra = {}) => { if (!s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state, ...extra }); };
-  tell("reconnecting");
+  setState(s, id, "reconnecting");
   try {
     for (let attempt = 0; !s.closing; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))));
@@ -349,18 +465,15 @@ async function reconnectLoop(s, id) {
       try {
         const oldUrl = s.conn.url;
         const r = await s.conn.reconnect({ newPort: attempt >= 2 });
-        authorize(s.conn, id);
-        if (r.url !== oldUrl) s.win.loadURL(r.url);
-        tell("connected", { backendRestarted: r.backendRestarted });
+        if (s.win && !s.win.isDestroyed()) { authorize(s.conn, id); if (r.url !== oldUrl) s.win.loadURL(r.url); }
+        setState(s, id, "connected");
+        if (s.win && !s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state: "connected", backendRestarted: r.backendRestarted });
         watchTunnel(s, id);
         return;
       } catch (e) {
         dlog(`remote ${id}: reconnect failed: ${e.title || e.message}`);
-        if (e.kind === "second_factor" || e.kind === "host_key" || e.kind === "key_rejected") {
-          tell("signed-out", { error: e.title, hint: e.hint, kind: e.kind });
-          return;
-        }
-        tell("reconnecting", { error: e.title || e.message });
+        if (["second_factor", "host_key", "key_rejected"].includes(e.kind)) { setState(s, id, "signed-out", errInfo(e)); return; }
+        setState(s, id, "reconnecting", errInfo(e));
       }
     }
   } finally { s.reconnecting = false; }
@@ -368,7 +481,7 @@ async function reconnectLoop(s, id) {
 
 // ------------------------------------------------------------ window
 
-function createWindow({ partition = null, title = "Codeviz", allowed = () => baseUrl } = {}) {
+function createWindow({ partition = null, title = "Codeviz", allowed = () => APP_ORIGIN } = {}) {
   const w = new BrowserWindow({
     width: 1440, height: 920, minWidth: 900, minHeight: 600,
     title,
@@ -417,34 +530,120 @@ if (!app.requestSingleInstanceLock()) {
   // ---- remote connections (D-030). Only the local window manages them.
   const fromLocal = (e) => win && e.sender === win.webContents;
   const wrapErr = (e) => { const err = new Error(JSON.stringify({ title: e.title || e.message, hint: e.hint || "", detail: e.detail || "" })); return err; };
-  ipcMain.handle("codeviz:conn-list", (e) => (fromLocal(e) ? readConns().map((c) => ({ ...c, open: remoteSessions.has(c.id) })) : []));
-  ipcMain.handle("codeviz:conn-save", (e, c) => {
+  ipcMain.handle("codeviz:conn-list", (e) => (fromLocal(e) ? backendList().filter((b) => b.kind === "remote") : []));
+  ipcMain.handle("codeviz:backends", (e) => (fromLocal(e) ? backendList() : []));
+  ipcMain.handle("codeviz:backend-connect", async (e, id) => {
+    if (!fromLocal(e)) return null;
+    try { await connectBackend(String(id), progressTo(e.sender, String(id))); return { ok: true }; }
+    catch (err) { dlog(`remote ${id}: ${err.title || err.message}`); throw wrapErr(err); }
+  });
+  ipcMain.handle("codeviz:backend-disconnect", (e, id) => { if (fromLocal(e)) disconnectBackend(String(id)); return true; });
+  ipcMain.handle("codeviz:conn-save", async (e, c) => {
     if (!fromLocal(e)) return null;
     try {
       const v = remote.validateConnection(c);
-      const list = readConns().filter((x) => x.id !== v.id);
-      list.push(v); writeConns(list);
-      return v;
+      const list = readConns();
+      const old = list.find((x) => x.id === v.id);
+      const clash = list.find((x) => x.id !== v.id && x.host === v.host);
+      if (clash) throw new remote.RemoteError(`${v.host} already has a connection ("${clash.name || clash.host}")`,
+        "One connection per host: edit that one instead (its folders, providers and permissions can all change).");
+      writeConns([...list.filter((x) => x.id !== v.id), { ...v, last_connected: old?.last_connected }]);
+      // Folders, providers or permissions changed on a connected box: restart its backend now, so
+      // narrowing takes effect immediately (the box enforces the new limits on every request).
+      const s = remoteSessions.get(v.id);
+      const changed = old && remote.launchId("x", old) !== remote.launchId("x", v) || old?.host !== v.host;
+      let restarted = false;
+      if (s?.state === "connected" && changed) {
+        disconnectBackend(v.id);
+        connectBackend(v.id, progressTo(e.sender, v.id)).catch(() => {});
+        restarted = true;
+      } else broadcast();
+      return { ...v, restarted };
     } catch (err) { throw wrapErr(err); }
   });
-  // From a box's own window: "Sign in again" after a reconnect stopped at a sign-in prompt.
-  ipcMain.handle("codeviz:conn-retry", (e) => {
-    for (const [id, s] of remoteSessions) {
-      if (!s.win.isDestroyed() && s.win.webContents === e.sender) { reconnectLoop(s, id); return true; }
+  // Codebases on this Mac that can be copied to a box (D-034).
+  ipcMain.handle("codeviz:import-list", async (e) => {
+    if (!fromLocal(e) && !sessionFor(e)) return [];
+    try {
+      const list = await (await fetch(`${baseUrl}/api/repos`)).json();
+      return list.map((r) => ({ id: r.id, name: r.repo_name, files: r.stats?.modules || 0, revision: r.revision?.id || "" }));
+    } catch { return []; }
+  });
+  // Copy one of them to a box (Mac -> box only; nothing from the box comes back).
+  ipcMain.handle("codeviz:import", async (e, repoId, backendId) => {
+    const found = sessionFor(e, fromLocal(e) ? String(backendId || "") : null);
+    if (!found) throw wrapErr(new remote.RemoteError("That dev box isn't connected"));
+    const [id, s] = found;
+    try {
+      const list = await (await fetch(`${baseUrl}/api/repos`)).json();
+      const repo = list.find((r) => r.id === String(repoId));
+      if (!repo) throw new remote.RemoteError("That codebase isn't in Codeviz on this Mac");
+      const tgz = await remote.packCodebase(repo, runCmd);
+      try {
+        const slug = repo.repo_name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 60) || "codebase";
+        const where = await s.conn.importCodebase(`${slug}-${repo.id.slice(-6)}`, tgz);
+        dlog(`remote ${id}: copied ${repo.repo_name} to ${where}`);
+        return { path: where };
+      } finally { fs.rmSync(path.dirname(tgz), { recursive: true, force: true }); }
+    } catch (err) { dlog(`remote ${id}: copy failed: ${err.title || err.message}`); throw wrapErr(err); }
+  });
+  // "Sign in again": from the main window (with an id) or a box's own window.
+  ipcMain.handle("codeviz:conn-retry", async (e, id) => {
+    if (id && fromLocal(e)) {
+      const s = remoteSessions.get(String(id));
+      if (s?.conn) { reconnectLoop(s, String(id)); return true; }
+      try { await connectBackend(String(id), progressTo(e.sender, String(id))); return true; } catch (err) { throw wrapErr(err); }
+    }
+    for (const [sid, s] of remoteSessions) {
+      if (s.win && !s.win.isDestroyed() && s.win.webContents === e.sender) { reconnectLoop(s, sid); return true; }
     }
     return false;
   });
-  ipcMain.handle("codeviz:conn-remove", (e, id) => {
+  // Remove: close its tunnel and shared sign-in, forget it here; optionally stop Codeviz on the box
+  // and delete its data there (~/.codeviz: diagrams, chats, copies) — the page confirms first.
+  ipcMain.handle("codeviz:conn-remove", async (e, id, opts = {}) => {
     if (!fromLocal(e)) return false;
-    const s = remoteSessions.get(id);
-    if (s && !s.win.isDestroyed()) s.win.close();
-    writeConns(readConns().filter((x) => x.id !== id));
-    return true;
+    id = String(id);
+    try {
+      if (opts.purge) {
+        const s = await connectBackend(id, progressTo(e.sender, id));
+        const r = await s.conn.sh(remote.purgeScript());
+        if (r.code) throw new remote.RemoteError("Couldn't clean up the dev box", "", r.stderr);
+      }
+      const s = remoteSessions.get(id);
+      disconnectBackend(id);
+      if (s?.conn) await s.conn.mux("exit").catch(() => {});
+      remoteSessions.delete(id);
+      writeConns(readConns().filter((x) => x.id !== id));
+      broadcast();
+      return true;
+    } catch (err) { throw wrapErr(err); }
   });
   ipcMain.handle("codeviz:conn-open", async (e, id) => {
     if (!fromLocal(e)) return null;
-    const progress = progressTo(e.sender, id);
-    try { return await openRemote(id, progress); } catch (err) { dlog(`remote ${id}: ${err.title || err.message}`); throw wrapErr(err); }
+    try { return await openRemoteWindow(String(id), progressTo(e.sender, String(id))); }
+    catch (err) { dlog(`remote ${id}: ${err.title || err.message}`); throw wrapErr(err); }
+  });
+  // Export / import connection settings (never tokens: none are stored).
+  ipcMain.handle("codeviz:conn-export", async (e) => {
+    if (!fromLocal(e)) return null;
+    const r = await dialog.showSaveDialog(win, { title: "Export connections", defaultPath: "codeviz-connections.json" });
+    if (r.canceled || !r.filePath) return null;
+    const out = readConns().map(({ id: _id, last_connected: _l, ...rest }) => rest);
+    fs.writeFileSync(r.filePath, JSON.stringify({ codeviz_connections: 1, connections: out }, null, 2) + "\n");
+    return { path: r.filePath, count: out.length };
+  });
+  ipcMain.handle("codeviz:conn-import", async (e) => {
+    if (!fromLocal(e)) return null;
+    const r = await dialog.showOpenDialog(win, { title: "Import connections", properties: ["openFile"], filters: [{ name: "JSON", extensions: ["json"] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    try {
+      const data = JSON.parse(fs.readFileSync(r.filePaths[0], "utf8"));
+      const res = remote.mergeConnections(readConns(), data.connections || data);
+      writeConns(res.list);
+      broadcast();
+      return { added: res.added, skipped: res.skipped };
+    } catch (err) { throw wrapErr(err.title ? err : new remote.RemoteError("Not a Codeviz connections file", err.message)); }
   });
 
   ipcMain.handle("codeviz:choose-folder", async () => {
@@ -498,6 +697,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    protocol.handle(APP_SCHEME, routeRequest);
     createWindow();
     try {
       baseUrl = await startBackend();
@@ -511,10 +711,11 @@ if (!app.requestSingleInstanceLock()) {
     }
     const req = pendingOpen;
     pendingOpen = null;
-    if (win) win.loadURL(baseUrl + (req ? hashFor(req) : ""));
+    if (win) win.loadURL(`${APP_ORIGIN}/${req ? hashFor(req) : ""}`);
+    broadcast();
   });
 
-  app.on("activate", () => { if (!win && baseUrl) { createWindow(); win.loadURL(baseUrl); } });
+  app.on("activate", () => { if (!win && baseUrl) { createWindow(); win.loadURL(`${APP_ORIGIN}/`); } });
   app.on("before-quit", () => { app.isQuitting = true; stopBackend(); });
   app.on("window-all-closed", () => { /* macOS: keep running in the Dock until Quit */ });
 }

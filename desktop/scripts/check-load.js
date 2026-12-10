@@ -10,7 +10,8 @@ const stub = {
     isPackaged: false, getVersion: () => "0.0.0", requestSingleInstanceLock: () => false,
     quit() {}, on() {}, whenReady: () => new Promise(() => {}), setAsDefaultProtocolClient() {},
   },
-  BrowserWindow: class {}, nativeTheme: {}, shell: {}, dialog: {}, ipcMain: { handle() {} }, session: {},
+  BrowserWindow: class { static getAllWindows() { return []; } }, nativeTheme: {}, shell: {}, dialog: {}, ipcMain: { handle() {} }, session: {},
+  protocol: { registerSchemesAsPrivileged() {}, handle() {} }, net: { fetch: () => Promise.reject(new Error("stub")) },
 };
 const load = Module._load;
 Module._load = function (request, ...rest) {

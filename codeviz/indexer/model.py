@@ -41,6 +41,7 @@ class ModuleInfo:
     doc: str = ""
     imports: list[str] = field(default_factory=list)      # resolved intra-repo module names
     ext_imports: list[str] = field(default_factory=list)  # external packages
+    ext_import_paths: list[str] = field(default_factory=list)  # full dotted external imports (D-034; compare)
     classes: list[ClassInfo] = field(default_factory=list)
     functions: list[FuncInfo] = field(default_factory=list)
     is_entry: bool = False

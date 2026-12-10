@@ -82,6 +82,17 @@ search hardening); MCP server allowlist (D-033, plugin protocol 1.2). Real-SSH t
 user-level `sshd` on a high port with its own host key and authorized_keys (see D-032), not the
 stand-in `ssh` — the stand-in can't show multiplexing or sshd-specific behaviour. The passcode prompt
 itself still needs a box that really asks for one.
+After 0.8.1 (unreleased): comparing 2-3 codebases (D-034, `codeviz/compare.py`): measured relation
+(fork / extension / independent), matrix + Details/Chat panel, chat across all codebases
+(`extra_dirs`, `MultiRepoTools`), "Copy a codebase from this Mac" for dev boxes. Verified live on
+SGLang vs vLLM (matrix ~35-65 s, chat cites both codebases). Deferred: "compare deeper" (sub-levels).
+Not yet seen: a real fork / out-of-tree pair (only fixture tests) — check its row order and wording.
+Also unreleased: one window for every machine (D-035): `codeviz-app://` router in main.js, per-machine
+Model settings, add-codebase "where", connection management (edit → restart, duplicate, remove +
+purge, export/import), cross-machine comparisons from snapshots (built on this Mac; needs a local
+agent), read-only command groups for plugins, symlink + MCP-parser fixes. E2E rig for the router:
+`npx electron .` with CODEVIZ_SSH=<wrapper adding -F test config> CODEVIZ_USER_DATA=<scratch> and
+`--remote-debugging-port`, against the user-level test sshd. Plan: ship D-034 + D-035 together as 0.9.0.
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

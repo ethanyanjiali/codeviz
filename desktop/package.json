@@ -1,7 +1,7 @@
 {
   "name": "codeviz-desktop",
   "productName": "Codeviz",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Desktop shell for codeviz: starts the local backend and shows the UI in a native window.",
   "main": "main.js",
   "private": true,

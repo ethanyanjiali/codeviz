@@ -11,6 +11,7 @@ Run: `uv run codeviz` (see codeviz/__main__.py) or `uv run uvicorn codeviz.serve
 from __future__ import annotations
 
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -23,6 +24,7 @@ from pydantic import BaseModel
 
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
+from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
 from .indexer import analyze_repo, code_highlights, modules_in_scope
 from .indexer.fs import Budget
 from .jobs import JobManager
@@ -40,6 +42,29 @@ from .errors import UserError
 from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class CompareMember(BaseModel):
+    """A codebase on another machine (D-035): its snapshot, fetched by the app from that machine."""
+    backend: str                   # the app's id for that machine
+    repo: str                      # its repo id there
+    host: str                      # shown to the user and the AI ("devbox")
+    snapshot: dict
+
+
+class CompareIn(BaseModel):
+    repos: list[str] = []          # repo ids on this backend; with `members`, see `order`
+    members: list[CompareMember] = []   # codebases on other machines (cross-machine comparison)
+    order: list[str] = []          # "local:<id>" / "<backend>:<id>" in display order (first = base)
+    provider: "ProviderIn"
+    refresh: bool = False
+
+
+class CompareChatIn(BaseModel):
+    provider: "ProviderIn"
+    message: str
+    row: str | None = None         # the matrix row the user has selected
+    capabilities: dict = {}
 
 
 class McpServersIn(BaseModel):
@@ -101,6 +126,11 @@ class ChatIn(BaseModel):
     view: str = ""                 # repo-wide chat: the diagram level the user is looking at
     capabilities: dict = {}        # chat agent: {"web", "mcp", "shell"} (D-026)
     message: str
+
+
+def _ant_signed_in() -> bool:
+    """Best effort: the Anthropic SDK can use an `ant auth login` profile instead of a key."""
+    return bool(shutil.which("ant"))
 
 
 def load_level(data: dict) -> Level:
@@ -337,6 +367,22 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             raise HTTPException(404, "level not generated yet")
         return rec
 
+    def build_level(rid: str, path: str, chain: list[Part], parent: Level | None, cfg: ProviderConfig, emit) -> dict:
+        """Generate, verify and save one diagram level (used by the level endpoint and comparisons)."""
+        provider = provider_factory(cfg)
+        level = generate_level(provider, store.index(rid), chain, emit, parent=parent)
+        meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
+                "revision": store.index(rid).get("revision")}     # what code it describes (D-030)
+        if chain:
+            # The parent's neighbours of the dived part, for the UI's "outside" cards (D-014).
+            nb = neighbours(chain[-1], parent)
+            meta["externals"] = [{"id": p.id, "name": p.name, "tagline": p.tagline, "kind": p.kind,
+                                  "index": parent.parts.index(p)} for p in nb.values()]
+        index = store.index(rid)
+        result, meta["code_refs"] = code_refs(
+            index, level.model_dump(), lambda p: modules_in_scope(index, p.get("packages") or []))
+        return store.save_level(rid, path, meta, result)
+
     @app.post("/api/repos/{rid}/level")
     def make_level(rid: str, body: LevelIn):
         need_repo(rid)
@@ -355,19 +401,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         cfg = provider_cfg(body.provider)
 
         def work(emit):
-            provider = provider_factory(cfg)
-            level = generate_level(provider, store.index(rid), chain, emit, parent=parent)
-            meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
-                    "revision": store.index(rid).get("revision")}     # what code it describes (D-030)
-            if chain:
-                # The parent's neighbours of the dived part, for the UI's "outside" cards (D-014).
-                nb = neighbours(chain[-1], parent)
-                meta["externals"] = [{"id": p.id, "name": p.name, "tagline": p.tagline, "kind": p.kind,
-                                      "index": parent.parts.index(p)} for p in nb.values()]
-            index = store.index(rid)
-            result, meta["code_refs"] = code_refs(
-                index, level.model_dump(), lambda p: modules_in_scope(index, p.get("packages") or []))
-            return store.save_level(rid, path, meta, result)
+            return build_level(rid, path, chain, parent, cfg, emit)
         job = jobs.submit("level", chain[-1].name if chain else "Top level", work)
         running[(rid, path)] = job.id
         return job.to_dict()
@@ -387,6 +421,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         the user's pick, narrowed by the connection's server list; a provider that can't limit
         servers gets no MCP at all when a list applies (fail closed)."""
         allow = mcp_allowlist(requested)
+        picked_groups = [str(g) for g in (requested or {}).get("command_groups") or []]
         if remote:
             requested = {k: v for k, v in caps(requested).items() if k in remote.caps}
             if remote.mcp_servers is not None:
@@ -398,7 +433,35 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 out["mcp_servers"] = allow
             else:
                 out["mcp"] = False
+        # Read-only command groups (D-035): only ones the plugin declares, the user picked and (on a
+        # dev box) the connection allows; never implied by shell.
+        declared = {g["id"] for g in plugin_groups(cfg)}
+        groups = [g for g in picked_groups if g in declared and (not remote or g in remote.command_groups)]
+        if groups:
+            out["command_groups"] = groups
         return out
+
+    def plugin_groups(cfg: ProviderConfig) -> list[dict]:
+        if cfg.kind != "plugin":
+            return []
+        info = next((p for p in discover(plugin_dirs) if p.id == cfg.plugin), None)
+        return list(info.command_groups) if info else []
+
+    def provider_available(cfg: ProviderConfig) -> str | None:
+        """Why this provider can't run here, or None (D-035: cross-machine comparisons need an AI
+        agent on this machine)."""
+        if cfg.kind == "plugin":
+            info = next((p for p in discover(plugin_dirs) if p.id == cfg.plugin), None)
+            return None if info and not info.error else f"plugin '{cfg.plugin}' isn't installed here"
+        preset = next((p for p in PRESETS if p["kind"] == cfg.kind), None)
+        if preset and preset.get("cli"):
+            exe = {"claude_code": "claude", "codex_cli": "codex", "antigravity_cli": "agy", "grok_cli": "grok"}.get(cfg.kind)
+            return None if exe and shutil.which(exe) else f"the `{exe}` CLI isn't installed here"
+        if cfg.kind in ("anthropic", "openai_compat"):
+            env = cfg.api_key_env or (preset or {}).get("api_key_env")
+            ok = cfg.api_key or (env and os.environ.get(env)) or cfg.kind == "openai_compat" or _ant_signed_in()
+            return None if ok else "no API key or sign-in is set up here"
+        return None
 
     mcp_cache: dict[str, tuple[float, dict]] = {}
 
@@ -419,6 +482,174 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                "servers": servers or [], "ceiling": ceiling}
         mcp_cache[key] = (time.time(), out)
         return out
+
+    # ---- comparisons (D-034)
+    def reindex(rid: str, emit) -> dict:
+        """Re-index a codebase in place (same id), e.g. when its index predates a field."""
+        old = store.index(rid)
+        opts = {k: v for k, v in (old.get("options") or {}).items() if k in ("include_tests", "include", "languages")}
+        budget = (Budget(remote.max_entries, remote.scan_seconds, progress=emit) if remote else Budget(progress=emit))
+        index = analyze_repo(old["repo"], budget=budget, **opts)
+        store.save_repo({**store.meta(rid), "options": index["options"]}, index)
+        return index
+
+    def comparison_view(rec: dict) -> dict:
+        """A stored comparison plus what the UI needs: each codebase's name and whether its top
+        level changed since (stale)."""
+        repos = []
+        ids = rec["meta"]["repos"]
+        members = rec["meta"].get("members") or [{"backend": "local", "repo": r} for r in ids]
+        names = [m.get("name") or (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
+                 if m["backend"] != "local" else (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
+                 for m in members]
+        keys = codebase_keys([{"repo_name": n} for n in names])      # how chat answers tag files
+        for m, name, key, gen in zip(members, names, keys, rec["meta"].get("levels_at") or [None] * len(ids), strict=False):
+            if m["backend"] != "local":       # on another machine (D-035): known only by its snapshot
+                repos.append({"id": m["repo"], "backend": m["backend"], "host": m.get("host"), "name": name,
+                              "key": key, "missing": False, "parts": m.get("parts") or {}, "stale": False,
+                              "external": True})
+                continue
+            rid = m["repo"]
+            ok = store.has_repo(rid)
+            top = store.get_level(rid, "") if ok else None
+            repos.append({"id": rid, "backend": "local", "name": name, "key": key, "missing": not ok,
+                          "parts": {p["id"]: p["name"] for p in (top["result"]["parts"] if top else [])},
+                          "stale": bool(top and gen and top["meta"].get("created_at") != gen)})
+        return {**rec, "repos": repos, "stale": any(r["stale"] for r in repos),
+                "cross_machine": any(r.get("external") for r in repos)}
+
+    @app.get("/api/repos/{rid}/snapshot")
+    def repo_snapshot(rid: str):
+        """Summary + code structure (no file contents) for a comparison on another machine (D-035)."""
+        need_repo(rid)
+        index = store.index(rid)
+        return snapshot(index, store.get_level(rid, ""))
+
+    @app.get("/api/comparisons")
+    def list_comparisons():
+        out = []
+        for c in store.list_comparisons():
+            out.append({**c, "names": [store.index(r)["repo_name"] if store.has_repo(r) else r for r in c["repos"]]})
+        return out
+
+    @app.post("/api/comparisons")
+    def make_comparison(body: CompareIn):
+        local_ids = list(dict.fromkeys(body.repos))
+        members = body.members
+        keys = ([f"local:{r}" for r in local_ids] + [f"{m.backend}:{m.repo}" for m in members])
+        order = [k for k in body.order if k in keys] + [k for k in keys if k not in body.order]
+        if not 2 <= len(order) <= MAX_COMPARE:
+            raise HTTPException(400, f"Pick 2 to {MAX_COMPARE} codebases")
+        for rid in local_ids:
+            need_repo(rid)
+        cfg = provider_cfg(body.provider)
+        if members:
+            for m in members:
+                if not (m.snapshot.get("level") and m.snapshot.get("modules") is not None):
+                    raise HTTPException(400, f"{m.host} sent no diagram for {m.repo}; open it there first")
+            why = provider_available(cfg)
+            if why:
+                raise UserError("No AI agent available on this Mac",
+                                f"Comparing codebases on different machines runs on this Mac, from summaries — but {why}. "
+                                "Pick a provider that works here in Settings → Model (This Mac).", kind="provider")
+        # Local-only comparisons keep the ids they always had (D-034).
+        cid = store.comparison_id([k.split(":", 1)[1] if k.startswith("local:") else k for k in order])
+        if not body.refresh and (rec := store.get_comparison(cid)):
+            return {"status": "done", "result": comparison_view(rec), "cached": True}
+        if (jid := running.get(("compare", cid))) and (j := jobs.get(jid)) and j.status in ("queued", "running"):
+            return j.to_dict()
+        by_key = {f"{m.backend}:{m.repo}": m for m in members}
+
+        def work(emit):
+            indexes, levels, levels_at, slots = [], [], [], []
+            for k in order:
+                if k.startswith("local:"):
+                    rid = k.split(":", 1)[1]
+                    index = store.index(rid)
+                    if needs_import_paths(index):
+                        emit(f"Re-indexing {index['repo_name']} (comparisons need full import paths)…")
+                        index = reindex(rid, emit)
+                    rec = store.get_level(rid, "")
+                    if rec is None:
+                        emit(f"{index['repo_name']} has no diagram yet; generating its top level…")
+                        rec = build_level(rid, "", [], None, cfg, emit)
+                    slots.append({"backend": "local", "repo": rid})
+                else:
+                    m = by_key[k]
+                    index, rec = external_index(m.snapshot, m.host), m.snapshot["level"]
+                    slots.append({"backend": m.backend, "repo": m.repo, "host": m.host, "name": index["repo_name"],
+                                  "parts": {p["id"]: p["name"] for p in rec["result"]["parts"]}})
+                indexes.append(index)
+                levels.append(load_level(rec["result"]))
+                levels_at.append(rec["meta"].get("created_at"))
+            emit("Measuring how the codebases relate…")
+            rel = relation(indexes, levels)
+            provider = provider_factory(cfg)
+            comp, refs = generate_comparison(provider, indexes, levels, rel, emit)
+            meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
+                    "repos": [s_["repo"] for s_ in slots], "members": slots, "levels_at": levels_at}
+            return comparison_view(store.save_comparison(cid, meta, rel, comp.model_dump(), refs))
+        job = jobs.submit("compare", "Comparison", work)
+        running[("compare", cid)] = job.id
+        return job.to_dict()
+
+    def need_comparison(cid: str) -> dict:
+        try:
+            rec = store.get_comparison(cid)
+        except ValueError:
+            rec = None
+        if not rec:
+            raise HTTPException(404, "Unknown comparison")
+        return rec
+
+    @app.get("/api/comparisons/{cid}")
+    def get_comparison(cid: str):
+        return comparison_view(need_comparison(cid))
+
+    @app.delete("/api/comparisons/{cid}")
+    def delete_comparison(cid: str):
+        need_comparison(cid)
+        store.delete_comparison(cid)
+        return {"ok": True}
+
+    @app.get("/api/comparisons/{cid}/chat")
+    def get_comparison_chat(cid: str):
+        need_comparison(cid)
+        return store.get_comparison_chat(cid)
+
+    @app.delete("/api/comparisons/{cid}/chat")
+    def reset_comparison_chat(cid: str):
+        need_comparison(cid)
+        store.save_comparison_chat(cid, [])
+        return {"ok": True}
+
+    @app.post("/api/comparisons/{cid}/chat")
+    def comparison_chat(cid: str, body: CompareChatIn):
+        rec = need_comparison(cid)
+        members = rec["meta"].get("members") or [{"backend": "local", "repo": r} for r in rec["meta"]["repos"]]
+        missing = [m["repo"] for m in members if m["backend"] == "local" and not store.has_repo(m["repo"])]
+        if missing:
+            raise HTTPException(400, "A compared codebase was removed; rebuild the comparison")
+        cfg = provider_cfg(body.provider)
+        agent_caps = effective_caps(cfg, body.capabilities)
+        user_msg = {"role": "user", "content": body.message.strip(), **({"row": body.row} if body.row else {})}
+        history = [*store.get_comparison_chat(cid)["messages"], user_msg]
+        comp = Comparison.model_validate(rec["result"])
+
+        def work(emit):
+            provider = provider_factory(cfg)
+            indexes = [store.index(m["repo"]) if m["backend"] == "local" else
+                       {"repo_name": m.get("name") or m["repo"], "repo": "", "external": True, "host": m.get("host"),
+                        "modules": {}, "stats": {"modules": 0}, "languages": []} for m in members]
+            reply = compare_chat_turn(provider, indexes, comp, rec["relation"], body.row,
+                                      [{"role": m["role"], "content": m["content"]} for m in history], emit,
+                                      capabilities=agent_caps)
+            used = [k for k, v in agent_caps.items() if v is True]
+            msgs = [*history, {"role": "assistant", "content": reply,
+                               "model": getattr(provider, "last_model", None) or cfg.model,
+                               **({"capabilities": used} if used else {})}]
+            return store.save_comparison_chat(cid, msgs, provider_meta(cfg))
+        return jobs.submit("chat", "Comparison", work).to_dict()
 
     @app.get("/api/repos/{rid}/chats")
     def list_chats(rid: str):
@@ -488,6 +719,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                               capabilities=agent_caps)
             model = getattr(provider, "last_model", None) or cfg.model
             used = [k for k, v in agent_caps.items() if v is True]
+            if agent_caps.get("command_groups"):
+                used.append("commands: " + ", ".join(agent_caps["command_groups"]))
             if agent_caps.get("mcp_servers"):
                 used = [f"mcp: {', '.join(agent_caps['mcp_servers'])}" if k == "mcp" else k for k in used]
             msgs = [*history, {"role": "assistant", "content": reply, "model": model,

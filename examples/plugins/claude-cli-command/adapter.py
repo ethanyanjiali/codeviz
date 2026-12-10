@@ -8,7 +8,9 @@ Chat requests carry `capabilities` ({"web", "mcp", "shell"}): what the user enab
 agent, limited to what plugin.json declares. Map each to your CLI's own flags (see chat()).
 Protocol 1.2 (plugin.json has "mcp_allowlist": true): `capabilities.mcp_servers`, when present,
 names the only MCP servers the agent may use; op "mcp_servers" lists the CLI's servers so the user
-can pick. Standard library only.
+can pick. `capabilities.commands` (1.2, from plugin.json "command_groups") lists read-only command
+prefixes the user approved; they become `Bash(<prefix>:*)` rules, so only those commands run (not a
+general shell). Standard library only.
 """
 
 import json
@@ -23,9 +25,9 @@ def progress(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def run(args: list[str], prompt: str) -> dict:
+def run(args: list[str], prompt: str, cwd: str | None = None) -> dict:
     """Run the CLI headless with stream-json output; return its final result event."""
-    proc = subprocess.Popen([CLI, "-p", "--output-format", "stream-json", "--verbose", *args],
+    proc = subprocess.Popen([CLI, "-p", "--output-format", "stream-json", "--verbose", *args], cwd=cwd,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     proc.stdin.write(prompt)
     proc.stdin.close()
@@ -80,28 +82,35 @@ def chat(req: dict) -> dict:
     if caps.get("shell"):
         tools += ["Bash"]
     servers = caps.get("mcp_servers") if caps.get("mcp") else None   # 1.2: only these MCP servers
-    if servers is not None:
-        # Explicit allow list + dontAsk: only the named servers' tools (and `tools`) may run.
+    commands = [] if caps.get("shell") else caps.get("commands") or []   # 1.2: approved read-only commands
+    if commands and "Bash" not in tools:
+        tools += ["Bash"]                                  # the tool exists, but only these rules may run
+    cmd_rules = [f"Bash({c}:*)" for c in commands]
+    if servers is not None or commands:
+        # Explicit allow list + dontAsk: only `tools`, the named MCP servers' tools and the
+        # approved command prefixes may run; everything else (e.g. `ls /`) is refused.
         open_perms = False
-        allow = ["--allowedTools", *tools, *("mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", n) for n in servers)]
+        allow = ["--allowedTools", *[t for t in tools if t != "Bash" or caps.get("shell")],
+                 *("mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", n) for n in servers or []), *cmd_rules]
     else:
         open_perms = bool(caps.get("mcp") or caps.get("shell"))   # MCP tools / Bash run without prompts
         allow = [] if open_perms else ["--allowedTools", *tools]
     res = run([*common(req, mcp=bool(caps.get("mcp")), open_perms=open_perms), "--tools", ",".join(tools),
                *allow, "--add-dir", req["workdir"]],
-              prompt + f"\n\n(The repository is at {req['workdir']}; use repo-relative paths.)")
+              prompt + f"\n\n(The repository is at {req['workdir']}; use repo-relative paths.)",
+              cwd=req["workdir"] if commands else None)   # approved commands (e.g. `git log`) run in the repo
     return {"ok": True, "text": res.get("result", ""), "model": res.get("model")}
 
 
+MCP_LINE = re.compile(r"^(?P<name>[^:]+?): (?P<target>.+) - (?P<sym>[✔✓✗✘⚠!]) (?P<status>.+)$")
+
+
 def mcp_servers(req: dict) -> dict:
-    """List the CLI's MCP servers (`claude mcp list`: "name: target - ✔ Connected")."""
+    """List the CLI's MCP servers. Only lines shaped like `name: target - ✔ Status` count; banners
+    and warnings such as "Warning: core MCP is disabled" are ignored."""
     out = subprocess.run([CLI, "mcp", "list"], capture_output=True, text=True, timeout=120).stdout
-    servers = []
-    for line in out.splitlines():
-        line = line.strip()
-        if ": " in line and not line.startswith(("Checking", "No MCP")):
-            name, rest = line.split(": ", 1)
-            servers.append({"name": name, "status": rest.rsplit(" - ", 1)[-1].lstrip("✔✓✗✘⚠ ") if " - " in rest else ""})
+    servers = [{"name": m["name"].strip(), "status": m["status"].strip()}
+               for m in (MCP_LINE.match(line.strip()) for line in out.splitlines()) if m]
     return {"ok": True, "servers": servers}
 
 

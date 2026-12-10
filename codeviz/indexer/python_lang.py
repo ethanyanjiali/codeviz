@@ -140,13 +140,14 @@ def resolve(modules: dict[str, ModuleInfo], py_raw: dict[str, list[str]]) -> Non
     known = {n for n, m in modules.items() if m.lang == "python"}
     top_level = {n.split(".")[0] for n in known}
     for name, imps in py_raw.items():
-        resolved, ext = set(), set()
+        resolved, ext, ext_paths = set(), set(), set()
         for imp in imps:
             if not imp:
                 continue
             parts = imp.split(".")
             if parts[0] not in top_level:
                 ext.add(parts[0])
+                ext_paths.add(imp)
                 continue
             for i in range(len(parts), 0, -1):
                 cand = ".".join(parts[:i])
@@ -156,3 +157,4 @@ def resolve(modules: dict[str, ModuleInfo], py_raw: dict[str, list[str]]) -> Non
                     break
         modules[name].imports = sorted(resolved)
         modules[name].ext_imports = sorted(ext)
+        modules[name].ext_import_paths = sorted(ext_paths)[:120]

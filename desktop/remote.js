@@ -28,12 +28,16 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const PROTOCOL = { name: "codeviz-remote", version: 1 };
 const REQUIRED_FEATURES = ["token-auth", "source-roots", "provider-allowlist"];
 const SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15"];
 const REMOTE_HOME = "~/.codeviz";
+// Codebases copied from the Mac (D-034) live here on the box; always an approved source folder.
+const IMPORTS = `${REMOTE_HOME}/imports`;
+const IMPORT_MAX_BYTES = 1024 * 1024 * 1024;
 const CONTROL_PERSIST = "8h";
 const SIGN_IN_WAIT_MS = 5 * 60 * 1000;
 const MUX_CHECK_MS = 5000;
@@ -89,9 +93,12 @@ function validateConnection(c) {
     caps: (c.caps || []).filter((x) => x === "web" || x === "mcp"),
     // D-032: MCP servers the chat agent may use on the box; empty = all of the box CLI's servers.
     mcp_servers: [...new Set((c.mcp_servers || []).map((x) => String(x).trim()).filter(Boolean))].slice(0, 50),
+    // D-035: read-only command groups (declared by a plugin on the box) the chat agent may use.
+    command_groups: [...new Set((c.command_groups || []).map((x) => String(x).trim()).filter(Boolean))].slice(0, 20),
     python: String(c.python || "").trim(),
   };
   for (const m of out.mcp_servers) if (!/^[A-Za-z0-9_][A-Za-z0-9 ._:@-]{0,99}$/.test(m)) throw new RemoteError("Not a valid MCP server name", m);
+  for (const g of out.command_groups) if (!/^[a-z0-9][a-z0-9_-]{0,40}$/.test(g)) throw new RemoteError("Not a valid command group id", g);
   if (!out.roots.length) throw new RemoteError("Add at least one source folder", "The folder(s) on the dev box that Codeviz may read, e.g. ~/src/llvm-project.");
   for (const r of out.roots) {
     if (!(r.startsWith("/") || r.startsWith("~/")) || r.split("/").includes("..") || /[\n\r\0]/.test(r))
@@ -158,23 +165,25 @@ function parseProbe(out) {
 // and the same roots/providers/caps.
 function launchId(sha, conn) {
   return sha.slice(0, 16) + "-" + crypto.createHash("sha256")
-    .update(JSON.stringify([conn.roots, conn.providers, conn.caps, ...(conn.mcp_servers?.length ? [conn.mcp_servers] : [])])).digest("hex").slice(0, 12);
+    .update(JSON.stringify([conn.roots, conn.providers, conn.caps, ...(conn.mcp_servers?.length ? [conn.mcp_servers] : []), "imports-1",
+      ...(conn.command_groups?.length ? [conn.command_groups] : [])])).digest("hex").slice(0, 12);
 }
 
 function backendScript({ sha, conn, python, launch }) {
   const R = `${REMOTE_HOME}/run`;
   const args = ["-s", "-m", "codeviz", "serve", "--remote", "--port", "0",
     "--token-file", `${R}/token`, "--run-dir", `${R}`,
-    ...conn.roots.flatMap((r) => ["--root", r]),
+    ...conn.roots.flatMap((r) => ["--root", r]), "--root", `${IMPORTS}`,
     ...conn.providers.flatMap((p) => ["--allow-provider", p]),
     ...(conn.caps.length ? ["--caps", conn.caps.join(",")] : []),
-    ...(conn.caps.includes("mcp") ? (conn.mcp_servers || []).flatMap((m) => ["--mcp-server", m]) : [])];
+    ...(conn.caps.includes("mcp") ? (conn.mcp_servers || []).flatMap((m) => ["--mcp-server", m]) : []),
+    ...(conn.command_groups || []).flatMap((g) => ["--command-group", g])];
   // `~/` paths expand on the box: quote everything except the leading ~/
   const q = (a) => (a.startsWith("~/") ? `~/${shQuote(a.slice(2))}` : shQuote(a));
   return [
     "set -u",
     `R=${R}; S="$R/server.json"; B=${REMOTE_HOME}/bundles/${sha}`,
-    "umask 077; mkdir -p \"$R\" && chmod 700 \"$R\"",
+    `umask 077; mkdir -p "$R" ${IMPORTS} && chmod 700 "$R"`,
     // Reuse: alive pid + same launch id. Stale: kill it (same user, our own process) and start fresh.
     `if [ -f "$S" ]; then`,
     `  info=$(${shQuote(python)} -c 'import json,os,sys
@@ -196,6 +205,82 @@ print(d["pid"], alive, d.get("bundle",""), d["port"])' "$S" 2>/dev/null || echo 
     `for i in $(seq 1 240); do [ -f "$S" ] && { cat "$S"; exit 0; }; sleep 0.5; done`,
     `echo "backend did not start; last log lines:" >&2; tail -n 25 "$R/backend.log" >&2; exit 4`,
   ].join("\n");
+}
+
+// Receives a codebase copied from the Mac (a .tar.gz on stdin) into ~/.codeviz/imports/<slug>,
+// replacing an earlier copy only once the new one is fully unpacked. Prints the final path.
+function importScript(slug) {
+  if (!/^[a-z0-9][a-z0-9._-]{0,80}$/.test(slug)) throw new RemoteError("Not a valid codebase name", slug);
+  const D = `${IMPORTS}/${slug}`;
+  return [
+    "set -eu",
+    `mkdir -p ${IMPORTS}`,
+    `D=${D}; T="$D.part.$$"`,
+    'mkdir -p "$T"',
+    'if ! tar xzf - -C "$T"; then rm -rf "$T"; echo "unpack failed" >&2; exit 6; fi',
+    'if [ -e "$D" ]; then mv "$D" "$D.old.$$"; fi',
+    'mv "$T" "$D"',
+    'rm -rf "$D.old.$$"',
+    'cd "$D" && pwd -P',
+  ].join("\n");
+}
+
+// Pack a Mac codebase for the box: tracked + untracked-but-not-ignored files when it's a git
+// checkout (no .git, no build output), else the folder minus common junk. Adds
+// .codeviz-source.json (name, origin, revision) so the box knows what the copy is.
+async function packCodebase(repo, runCmd) {
+  const src = repo.path;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codeviz-copy-"));
+  const tgz = path.join(tmp, "codebase.tgz");
+  const git = async (...args) => runCmd("git", ["-C", src, ...args], { timeout: 60000 });
+  const info = { name: repo.repo_name, copied_from: "mac", copied_at: new Date().toISOString(),
+    revision: repo.revision?.id || "", origin: "" };
+  const origin = await git("config", "--get", "remote.origin.url");
+  if (origin.code === 0) info.origin = origin.stdout.trim().replace(/\/\/[^/@]*@/, "//");   // drop credentials
+  fs.writeFileSync(path.join(tmp, ".codeviz-source.json"), JSON.stringify(info, null, 2) + "\n");
+  const files = await git("ls-files", "-z", "--cached", "--others", "--exclude-standard");
+  const tar = path.join(tmp, "codebase.tar");
+  const T = { timeout: 10 * 60 * 1000 };
+  let r;
+  if (files.code === 0 && files.stdout.length) {
+    fs.writeFileSync(path.join(tmp, "files"), files.stdout);
+    r = await runCmd("/usr/bin/tar", ["-cf", tar, "-C", src, "--null", "-T", path.join(tmp, "files")], T);
+  } else {
+    r = await runCmd("/usr/bin/tar", ["-cf", tar, "--exclude", ".git", "--exclude", "node_modules", "--exclude", ".venv",
+      "--exclude", "__pycache__", "--exclude", "*.pyc", "-C", src, "."], T);
+  }
+  // Separate steps: BSD tar applies a later -C to a -T file list too.
+  if (!r.code) r = await runCmd("/usr/bin/tar", ["-rf", tar, "-C", tmp, ".codeviz-source.json"], T);
+  if (!r.code) r = await runCmd("/usr/bin/gzip", ["-n", tar], T);
+  if (r.code) throw new RemoteError("Couldn't pack the codebase", "", r.stderr);
+  fs.renameSync(tar + ".gz", tgz);
+  return tgz;
+}
+
+// Stop Codeviz on the box and delete everything it keeps there (~/.codeviz: bundles, run files,
+// data with diagrams/chats, copied codebases). Only after the user confirmed in the UI.
+function purgeScript() {
+  return [
+    "set -u",
+    `S=${REMOTE_HOME}/run/server.json`,
+    'if [ -f "$S" ]; then pid=$(sed -n \'s/.*"pid": *\\([0-9]*\\).*/\\1/p\' "$S"); [ -n "$pid" ] && kill "$pid" 2>/dev/null; sleep 1; fi',
+    `rm -rf ${REMOTE_HOME}`,
+    "echo removed",
+  ].join("\n");
+}
+
+// Add imported connections (from an export file) to `list`: each validated, given a fresh id;
+// hosts that already have a connection are skipped (one connection per host).
+function mergeConnections(list, incoming) {
+  if (!Array.isArray(incoming)) throw new RemoteError("Not a Codeviz connections file", "Expected a list of connections.");
+  const out = [...list], added = [], skipped = [];
+  for (const raw of incoming) {
+    let v;
+    try { v = validateConnection({ ...raw, id: undefined }); } catch (e) { skipped.push(`${raw?.host || "?"}: ${e.title || e.message}`); continue; }
+    if (out.some((x) => x.host === v.host)) { skipped.push(`${v.host}: already has a connection`); continue; }
+    out.push(v); added.push(v.name || v.host);
+  }
+  return { list: out, added, skipped };
 }
 
 function installScript(sha) {
@@ -326,6 +411,16 @@ class Connection {
     return parseProbe(r.stdout);
   }
 
+  // Copy a Mac codebase (already packed as .tar.gz) to the box; returns its absolute path there.
+  async importCodebase(slug, tgz) {
+    const size = fs.statSync(tgz).size;
+    if (size > IMPORT_MAX_BYTES) throw new RemoteError("That codebase is too big to copy", `${Math.round(size / 1e6)} MB packed; the limit is 1 GB. Put a checkout on the box instead.`);
+    this.io.log(`Copying ${slug} to the dev box (${Math.max(1, Math.round(size / 1e6))} MB)…`);
+    const r = await this.sh(importScript(slug), fs.readFileSync(tgz));
+    if (r.code) throw new RemoteError("Couldn't copy the codebase to the dev box", "", r.stderr);
+    return r.stdout.trim().split("\n").pop();
+  }
+
   async install(probe) {
     const { tgz, sha } = await this.io.buildBundle(probe);
     const ok = await this.sh(`test -f ${REMOTE_HOME}/bundles/${sha}/.ok`);
@@ -431,4 +526,4 @@ function checkProtocol(h) {
 }
 
 module.exports = { PROTOCOL, REQUIRED_FEATURES, SSH_OPTS, RemoteError, Connection, MuxTunnel, validateHost, validateConnection,
-  sshOpts, signInArgs, signInScript, explainSsh, platformFor, parseProbe, launchId, backendScript, installScript, buildBundle, checkProtocol, shQuote, PROBE_SCRIPT };
+  sshOpts, signInArgs, signInScript, explainSsh, importScript, packCodebase, purgeScript, mergeConnections, IMPORTS, platformFor, parseProbe, launchId, backendScript, installScript, buildBundle, checkProtocol, shQuote, PROBE_SCRIPT };

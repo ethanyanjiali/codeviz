@@ -43,6 +43,7 @@
   <div class="cluster glass">
     <span id="connPill" class="pill conn-pill hidden" title=""><i class="ic" data-ic="server"></i><span id="connName"></span></span>
     <button id="recentBtn" class="pill theme-btn" title="Recent conversations"><i class="ic" data-ic="history"></i></button>
+    <button id="compareBtn" class="pill theme-btn" title="Compare codebases"><i class="ic" data-ic="compare"></i></button>
     <button id="askBtn" class="pill" title="Ask about the whole codebase"><i class="ic" data-ic="chat"></i><span>Ask</span></button>
     <div id="modeSeg" class="seg mode-seg" role="tablist" aria-label="View">
       <span class="seg-ind"></span>
@@ -59,6 +60,15 @@
 <div id="connBanner" class="conn-banner glass hidden" role="status"></div>
 
 <!-- Repo popover -->
+<div id="comparePop" class="popover glass hidden compare-pop">
+  <div class="pop-title">Compare codebases</div>
+  <div id="cmpPick" class="cmp-pick"></div>
+  <div class="cmp-pick-foot"><span id="cmpPickNote" class="muted">Pick 2 or 3. The first is the base.</span>
+    <button id="cmpGo" class="btn primary sm" disabled>Compare</button></div>
+  <div id="cmpImport" class="cmp-import hidden"></div>
+  <div id="cmpSavedWrap" class="hidden"><div class="pop-title cmp-saved-title">Saved comparisons</div><div id="cmpSaved" class="cmp-saved"></div></div>
+</div>
+
 <div id="recentPop" class="popover glass hidden recent-pop">
   <div class="pop-title">Recent conversations</div>
   <div id="recentList" class="recent-list"></div>
@@ -68,6 +78,7 @@
   <div class="pop-title">Codebases</div>
   <div id="repoList" class="pop-list"></div>
   <form id="addForm" class="add-row">
+    <select id="addWhere" class="where hidden" title="Where to look for it"></select>
     <input id="addInput" placeholder="Local path or git URL" autocomplete="off" spellcheck="false">
     <button class="btn primary sm">Add</button>
   </form>
@@ -89,6 +100,7 @@
     <div class="logo big" aria-hidden="true"></div>
     <h1>Understand any codebase</h1>
     <form id="heroForm" class="hero-form">
+      <select id="heroWhere" class="where hidden" title="Where to look for it"></select>
       <input id="heroInput" placeholder="Local path or git URL" autocomplete="off" spellcheck="false">
       <button class="btn primary">Analyze</button>
     </form>
@@ -129,7 +141,9 @@
 
       <section data-sec="model" class="hidden">
         <h2>Model</h2>
-        <p class="lead-note">Used for new diagram levels and chat replies.</p>
+        <p class="lead-note">Used for new diagram levels and chat replies. Each machine has its own choice:
+          codebases on a dev box are explained by AI on that box.</p>
+        <label id="pvMachineRow" class="field hidden"><span>Machine</span><select id="pvMachine"></select></label>
         <div class="form-grid">
           <label class="field"><span>Provider</span><select id="pvPreset"></select></label>
           <label class="field"><span>Model</span><input id="pvModel" list="pvModels" spellcheck="false"><datalist id="pvModels"></datalist></label>
@@ -152,6 +166,10 @@
             <button class="btn sm ghost" id="mcpRefresh" type="button">Refresh list</button></div>
           <div id="mcpList" class="mcp-list"></div>
           <p id="mcpNote" class="note"></p>
+        </div>
+        <div id="cmdGroups" class="mcp-pick hidden">
+          <div class="mcp-head"><span>Read-only commands the agent may run (declared by the plugin; not a shell)</span></div>
+          <div id="cmdGroupList" class="mcp-list"></div>
         </div>
         <p id="capNote" class="note"></p>
       </section>
@@ -178,9 +196,10 @@
 
       <section data-sec="connections" class="hidden">
         <h2>Connections</h2>
-        <p class="lead-note">Run Codeviz on a remote dev box over SSH — for repos too big to pull to this Mac (think a
-          Chromium- or LLVM-sized checkout on a cloud VM). Indexing, search and AI run on the box; this Mac only
-          shows the window. Nothing from the box is stored on this Mac.</p>
+        <p class="lead-note">Run Codeviz on remote dev boxes over SSH — for repos too big to pull to this Mac (think a
+          Chromium- or LLVM-sized checkout on a cloud VM). A connected box's codebases appear in this window next to
+          this Mac's; indexing, search and AI for them run on the box. Nothing from the box is stored on this Mac.</p>
+        <div class="cn-tools"><button id="cnImport" class="btn sm ghost">Import…</button><button id="cnExport" class="btn sm ghost">Export…</button></div>
         <div id="cnList" class="cn-list"></div>
         <form id="cnForm" class="store-card cn-form">
           <div class="cmd-label" id="cnFormTitle">Add a dev box</div>
@@ -197,6 +216,8 @@
             <div class="cn-provs"><label><input type="checkbox" data-ccap="web"> Web search &amp; fetch</label>
               <label><input type="checkbox" data-ccap="mcp"> The box's MCP servers</label></div>
             <input id="cnMcp" placeholder="only these MCP servers, comma-separated (empty = all of the box's servers)" spellcheck="false"></div>
+          <label class="field"><span>Read-only command groups the chat agent may run (ids declared by the box's plugin, e.g. docs-search). Separate from shell, which stays off.</span>
+            <input id="cnCmds" placeholder="docs-search, code-search" spellcheck="false"></label>
           <details class="cn-adv"><summary>Advanced</summary>
             <label class="field"><span>Python on the box (3.13+; default: first python3.14/3.13/python3 on PATH)</span>
               <input id="cnPython" placeholder="/usr/bin/python3.14" spellcheck="false"></label></details>
@@ -294,6 +315,48 @@
     </form>
   </div>
 </aside>
+
+<!-- Comparison (D-034): matrix of matching parts + Details / Chat panel -->
+<section id="compareView" class="compareview hidden" aria-label="Comparison">
+  <div class="cmp-main">
+    <header class="cmp-head glass">
+      <div class="cmp-head-top">
+        <div class="cmp-chips" id="cmpChips"></div>
+        <span id="cmpMode" class="cmp-mode"></span>
+        <div class="cmp-head-actions">
+          <button id="cmpStale" class="btn sm ghost hidden" title="A codebase's diagram changed since this comparison was made"><i class="ic" data-ic="reset"></i>Rebuild</button>
+          <button id="cmpAsk" class="btn sm"><i class="ic" data-ic="chat"></i>Ask</button>
+          <button id="cmpClose" class="icon-btn" title="Close comparison"><i class="ic" data-ic="x"></i></button>
+        </div>
+      </div>
+      <p id="cmpHeadline" class="cmp-headline"></p>
+    </header>
+    <div class="cmp-matrix glass"><div id="cmpGrid" class="cmp-grid"></div></div>
+  </div>
+  <aside id="cmpPanel" class="cmp-panel glass" aria-hidden="true">
+    <div class="panel-head">
+      <div class="ptitles"><div id="cpName" class="pname"></div><div id="cpTag" class="ptag"></div></div>
+      <button id="cpClose" class="icon-btn" title="Close"><i class="ic" data-ic="x"></i></button>
+    </div>
+    <div class="panel-bar">
+      <div class="seg" role="tablist" id="cpSeg">
+        <span class="seg-ind"></span>
+        <button role="tab" data-cview="details" class="on">Details</button>
+        <button role="tab" data-cview="chat">Chat</button>
+      </div>
+    </div>
+    <div id="cpDetails" class="pview"></div>
+    <div id="cpChat" class="pview chat hidden">
+      <div class="ctx"><span id="cpCtx"></span><button id="cpReset" class="icon-btn sm" title="New conversation"><i class="ic" data-ic="reset"></i></button></div>
+      <div id="cpMsgs" class="msgs"></div>
+      <form id="cpForm" class="composer">
+        <textarea id="cpInput" rows="1" placeholder="Ask how they differ…"></textarea>
+        <button class="send" title="Send"><i class="ic" data-ic="send"></i></button>
+      </form>
+    </div>
+  </aside>
+</section>
+<button id="cmpBack" class="pill cmp-back glass hidden"><i class="ic" data-ic="chevron"></i><span>Back to comparison</span></button>
 
 <!-- Code browser (PLAN-0.7 §5-6) -->
 <section id="codeView" class="codeview hidden" aria-label="Code browser">

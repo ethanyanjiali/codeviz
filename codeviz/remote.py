@@ -83,6 +83,7 @@ class RemoteConfig:
     allow_providers: list[str] = field(default_factory=list)
     caps: list[str] = field(default_factory=list)       # chat-capability ceiling: subset of web, mcp
     mcp_servers: list[str] | None = None                # D-032: only these MCP servers (None = all)
+    command_groups: list[str] = field(default_factory=list)   # D-035: read-only command groups allowed (none by default)
     run_dir: Path | None = None
     max_entries: int = 1_000_000                      # scan budget per indexing run
     scan_seconds: float = 1200
@@ -107,14 +108,16 @@ class RemoteConfig:
             raise RemoteError("Use an absolute folder path", src, kind="source")
         if ".." in p.parts:
             raise RemoteError("Paths with '..' aren't allowed", src, kind="source")
-        if p.is_symlink():
-            raise RemoteError("Symlinked folders aren't allowed", src, kind="source")
+        # Symlinked paths (e.g. ~/checkout -> /data/users/me/checkout) are resolved to the real
+        # folder, which is what gets checked, indexed and stored (D-035): the same codebase
+        # reached through a link and through its real path is one codebase.
         real = p.resolve()
+        shown = src if str(real) == str(p) else f"{src} (really {real})"
         if not real.is_dir():
-            raise RemoteError("Folder not found on the dev machine", src, kind="source")
+            raise RemoteError("Folder not found on the dev machine", shown, kind="source")
         if not any(real == r or r in real.parents for r in self.roots):
             raise RemoteError("Folder is outside the approved source folders",
-                              "Approved: " + ", ".join(map(str, self.roots))
+                              f"{shown} isn't under the approved folders: " + ", ".join(map(str, self.roots))
                               + ". Change them in Settings → Connections on the Mac.", kind="source")
         return real
 
@@ -145,4 +148,5 @@ class RemoteConfig:
 
     def describe(self) -> dict:
         return {"roots": [str(r) for r in self.roots], "providers": list(self.allow_providers),
-                "caps": list(self.caps), "mcp_servers": self.mcp_servers, "browse_only": not self.allow_providers}
+                "caps": list(self.caps), "mcp_servers": self.mcp_servers, "command_groups": list(self.command_groups),
+                "browse_only": not self.allow_providers}

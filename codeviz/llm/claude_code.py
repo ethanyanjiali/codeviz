@@ -17,6 +17,7 @@ not loaded), `--setting-sources ""`, `--strict-mcp-config` (no MCP servers),
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -53,7 +54,7 @@ class ClaudeCodeProvider(Provider):
         except Exception as e:
             raise ProviderError(f"Claude Code output did not match {schema.__name__}: {e}") from e
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
         if not workdir:
             raise ProviderError("Claude Code provider needs the repository directory (workdir).")
         c = caps(capabilities)
@@ -63,7 +64,8 @@ class ClaudeCodeProvider(Provider):
                 f"Read, Grep and Glob tools on it" + (", WebSearch/WebFetch for the web" if c["web"] else "")
                 + (", your MCP tools (e.g. internal docs)" if c["mcp"] else "")
                 + (", and Bash for commands (cd into the repository first)" if c["shell"] else "")
-                + ". Refer to files by paths RELATIVE to the repository root.")
+                + ". Refer to files by paths RELATIVE to the repository root."
+                + (f" Other codebases you can read the same way: {', '.join(extra_dirs)}." if extra_dirs else ""))
         if allow is not None:
             # Only the approved servers' tools may run (D-032): dontAsk + an explicit allow list
             # instead of bypassPermissions, so other servers' tools (e.g. ones that change configs)
@@ -72,6 +74,8 @@ class ClaudeCodeProvider(Provider):
                                allowed=names + [claude_mcp_rule(x) for x in allow])
         else:
             cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"])
+        for d in extra_dirs or []:                       # compared codebases (D-034)
+            cmd += ["--add-dir", d]
         result = self._exec(cmd, self.transcript(history), workdir, emit)
         return str(result.get("result") or "").strip()
 
@@ -182,14 +186,15 @@ def _auth_label(source) -> str:
     return "Claude subscription" if source in (None, "", "none") else f"API key ({source})"
 
 
+MCP_LINE = re.compile(r"^(?P<name>[^:]+?): (?P<target>.+) - (?P<sym>[✔✓✗✘⚠!]) (?P<status>.+)$")
+
+
 def parse_claude_mcp_list(out: str) -> list[dict]:
-    """Lines like `name: <command or URL> - ✔ Connected` (names may contain spaces)."""
+    """Only lines shaped like `name: <command or URL> - ✔ Connected` count as servers (names may
+    contain spaces); banners and warnings ("Warning: …", "Checking …") are ignored."""
     servers = []
     for line in out.splitlines():
-        line = line.strip()
-        if not line or line.startswith("Checking") or ": " not in line or line.startswith("No MCP"):
-            continue
-        name, rest = line.split(": ", 1)
-        status = rest.rsplit(" - ", 1)[1].lstrip("✔✓✗✘⚠ ").strip() if " - " in rest else ""
-        servers.append({"name": name.strip(), "status": status})
+        m = MCP_LINE.match(line.strip())
+        if m:
+            servers.append({"name": m["name"].strip(), "status": m["status"].strip()})
     return servers

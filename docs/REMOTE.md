@@ -50,7 +50,38 @@ Settings → **Connections** (desktop app):
   box's window, Settings → Model → Chat agent then shows the box's servers and lets you narrow
   further. Providers that can't limit servers get no MCP when a list applies (D-032).
 
-**Connect** opens a new window for the box. Add a codebase there by its folder path on the box.
+**Connect** adds the box to the main window (D-035): its codebases appear in the codebase menu
+under the box's name, next to this Mac's. Add one with **Add** → pick the box in the "where" menu →
+its folder path on the box. Each machine has its own Model / Chat agent choice (Settings → Model →
+Machine). **Own window** opens the box in a separate window instead, the way 0.8 did.
+
+Managing boxes (Settings → Connections): edit any field (saving restarts a connected box's backend
+when folders, providers or permissions change, so narrowing takes effect at once; the card shows
+what the box allows right now), Connect / Disconnect / Sign in again, Duplicate (for the next box),
+Remove (optionally stopping Codeviz on the box and deleting `~/.codeviz` there), Export / Import (no
+secrets). One connection per host.
+
+- **Read-only command groups** — optional ids of command groups the box's plugin declares (e.g. a
+  CLI that searches internal docs). The chat agent may run only those command prefixes; full shell
+  stays off. None by default.
+
+Deep links name the machine: `codeviz://open?source=<folder on the box>&backend=<host>` (or
+`--backend <host>`); the app connects first if needed.
+
+## Comparing with code from your Mac
+
+Comparisons (D-034) run where the code is, so every compared codebase must be on the box. If one
+of them only exists on your Mac — typically the open-source upstream of an out-of-tree variant
+that lives on the box, when the box can't reach public Git hosts — open **Compare** in the box's
+window and use **Copy a codebase from this Mac…**:
+
+- Copies the files of a codebase already in Codeviz on the Mac: for a git checkout the tracked and
+  untracked-but-not-ignored files (no `.git`, no build output), plus `.codeviz-source.json` with
+  its name, origin URL (credentials removed) and revision.
+- Streams them over the existing SSH connection into `~/.codeviz/imports/<name>-<id>` on the box,
+  which is always an approved source folder; copying again replaces the earlier copy in place.
+  Limit: 1 GB packed.
+- Copies only go from the Mac to the box. Nothing from the box is stored on the Mac.
 
 ## Signing in
 

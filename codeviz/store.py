@@ -5,6 +5,8 @@ Layout (under the data dir, default ./.codeviz-data):
     repos/<repo_id>/index.json            static index (indexer JSON contract)
     repos/<repo_id>/levels/<key>.json     {"meta", "result": Level} per diagram path
     repos/<repo_id>/chats/<key>.json      {"meta", "messages": [...]} per part path
+    comparisons/<cid>.json                {"meta", "relation", "result": Comparison, "refs"} (D-034)
+    comparisons/<cid>.chat.json           {"meta", "messages": [...]} the comparison's conversation
 
 A *path* names a place in the zoomable diagram: "" is the top level, "frontend" is the
 level inside part "frontend", "frontend/tokenizer" one level deeper. Chats are keyed by the
@@ -185,3 +187,53 @@ class Store:
 
     def delete_chat(self, repo_id: str, path: str) -> None:
         (self._dir(repo_id) / "chats" / f"{path_key(path)}.json").unlink(missing_ok=True)
+
+    # ---- comparisons (D-034)
+    @staticmethod
+    def comparison_id(repo_ids: list[str]) -> str:
+        """Order matters: the first codebase is the base."""
+        return "cmp-" + hashlib.sha1("|".join(repo_ids).encode()).hexdigest()[:12]
+
+    def _cmp(self, cid: str, suffix: str = "") -> Path:
+        if not re.fullmatch(r"cmp-[a-f0-9]{12}", cid):
+            raise ValueError("bad comparison id")
+        return self.root / "comparisons" / f"{cid}{suffix}.json"
+
+    def get_comparison(self, cid: str) -> dict | None:
+        return self._read(self._cmp(cid))
+
+    def save_comparison(self, cid: str, meta: dict, relation: dict, result: dict, refs: dict) -> dict:
+        rec = {"meta": {**meta, "id": cid, "generated_at": time.time()}, "relation": relation,
+               "result": result, "refs": refs}
+        self._write(self._cmp(cid), rec)
+        return rec
+
+    def list_comparisons(self) -> list[dict]:
+        out = []
+        d = self.root / "comparisons"
+        for f in sorted(d.glob("cmp-*.json")) if d.is_dir() else []:
+            if f.name.endswith(".chat.json"):
+                continue
+            try:
+                rec = self._read(f)
+            except (OSError, ValueError):
+                continue
+            if rec:
+                chat = self.get_comparison_chat(rec["meta"]["id"])
+                users = [m for m in chat["messages"] if m.get("role") == "user"]
+                out.append({**rec["meta"], "mode": rec["relation"].get("mode"), "headline": rec["result"].get("headline", ""),
+                            "chat_count": len(users), "chat_updated_at": chat["meta"].get("updated_at"),
+                            "last_user": (users[-1]["content"] if users else "")[:200]})
+        return sorted(out, key=lambda c: -max(c.get("generated_at") or 0, c.get("chat_updated_at") or 0))
+
+    def delete_comparison(self, cid: str) -> None:
+        self._cmp(cid).unlink(missing_ok=True)
+        self._cmp(cid, ".chat").unlink(missing_ok=True)
+
+    def get_comparison_chat(self, cid: str) -> dict:
+        return self._read(self._cmp(cid, ".chat")) or {"meta": {}, "messages": []}
+
+    def save_comparison_chat(self, cid: str, messages: list[dict], meta: dict | None = None) -> dict:
+        rec = {"meta": {**(meta or {}), "updated_at": time.time()}, "messages": messages}
+        self._write(self._cmp(cid, ".chat"), rec)
+        return rec

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -84,6 +85,14 @@ def vcs_revision(path: Path, timeout: float = 10) -> dict | None:
         rev = r.stdout.strip().split()[0] if r.returncode == 0 and r.stdout.strip() else ""
         if re.fullmatch(r"[0-9a-f]{12,64}\+?", rev):
             return {"vcs": vcs, "id": rev}
+    # A codebase copied to a dev box by the desktop app (D-034) has no VCS metadata, only a note
+    # of what it was copied from.
+    try:
+        note = json.loads((Path(path) / ".codeviz-source.json").read_text())
+        if re.fullmatch(r"[0-9a-f]{12,64}\+?", str(note.get("revision", ""))):
+            return {"vcs": "copy", "id": note["revision"], "origin": str(note.get("origin", ""))[:300]}
+    except (OSError, ValueError, AttributeError):
+        pass
     return None
 
 

@@ -189,9 +189,71 @@ test("connection MCP server list: validated, passed as --mcp-server only with th
   const noMcp = R.validateConnection({ ...CONN, caps: ["web"], mcp_servers: ["docs-search"] });
   assert.doesNotMatch(R.backendScript({ sha: "a".repeat(64), conn: noMcp, python: "/usr/bin/python3", launch: "x" }), /--mcp-server/);
   assert.notEqual(R.launchId("a".repeat(64), conn), R.launchId("a".repeat(64), { ...conn, mcp_servers: [] }));
-  // connections saved before D-032 keep their launch id (no needless backend restart)
+  // a connection without a server list hashes exactly as before the list existed (plus the
+  // one-time "imports-1" marker of D-034)
   const old = R.validateConnection(CONN);
   assert.equal(R.launchId("a".repeat(64), old), "a".repeat(16) + "-" + require("node:crypto").createHash("sha256")
-    .update(JSON.stringify([old.roots, old.providers, old.caps])).digest("hex").slice(0, 12));
+    .update(JSON.stringify([old.roots, old.providers, old.caps, "imports-1"])).digest("hex").slice(0, 12));
   assert.throws(() => R.validateConnection({ ...CONN, mcp_servers: ["$(x)"] }));
+});
+
+test("copied codebases: the imports folder is always an approved root; names can't escape it", () => {
+  const conn = R.validateConnection(CONN);
+  const s = R.backendScript({ sha: "a".repeat(64), conn, python: "/usr/bin/python3", launch: "x" });
+  assert.match(s, /'--root' ~\/'\.codeviz\/imports'/);
+  assert.match(R.importScript("sglang-abc123"), /imports\/sglang-abc123/);
+  for (const bad of ["../x", "a/b", "", "-rf", "x y"]) assert.throws(() => R.importScript(bad));
+});
+
+test("packCodebase: tracked + untracked files of a git checkout, no .git, plus a source note", async () => {
+  const { spawnSync, spawn } = require("node:child_process");
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), "cv-src-"));
+  fs.mkdirSync(path.join(src, "pkg"));
+  fs.writeFileSync(path.join(src, "pkg", "a.py"), "x = 1\n");
+  fs.writeFileSync(path.join(src, "new.py"), "y = 2\n");
+  fs.writeFileSync(path.join(src, ".gitignore"), "build/\n");
+  fs.mkdirSync(path.join(src, "build")); fs.writeFileSync(path.join(src, "build", "junk.o"), "j");
+  const g = (...a) => spawnSync("git", ["-C", src, ...a], { encoding: "utf8" });
+  g("init", "-q"); g("add", "pkg/a.py", ".gitignore"); g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x");
+  g("remote", "add", "origin", "https://user:secret@example.com/org/repo.git");
+  const run = (cmd, args) => new Promise((res) => { const p = spawn(cmd, args); let o = "", e = "";
+    p.stdout.on("data", (d) => o += d); p.stderr.on("data", (d) => e += d); p.on("close", (code) => res({ code, stdout: o, stderr: e })); });
+  const tgz = await R.packCodebase({ path: src, repo_name: "repo", revision: { id: "a".repeat(40) } }, run);
+  const list = spawnSync("tar", ["-tzf", tgz], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).sort();
+  assert.deepEqual(list, [".codeviz-source.json", ".gitignore", "new.py", "pkg/a.py"]);
+  const note = JSON.parse(spawnSync("tar", ["-xzOf", tgz, ".codeviz-source.json"], { encoding: "utf8" }).stdout);
+  assert.equal(note.origin, "https://example.com/org/repo.git");          // credentials dropped
+  assert.equal(note.revision, "a".repeat(40));
+});
+
+test("purge script stops the backend and deletes only ~/.codeviz", () => {
+  const s = R.purgeScript();
+  assert.match(s, /server\.json/);
+  assert.match(s, /kill "\$pid"/);
+  assert.match(s, /rm -rf ~\/\.codeviz$/m);
+  assert.doesNotMatch(s, /rm -rf ~\s*$|rm -rf \/\s/m);
+});
+
+test("importing connections: validated, fresh ids, one connection per host", () => {
+  const existing = [R.validateConnection({ ...CONN, id: "a1" })];
+  const r = R.mergeConnections(existing, [
+    { ...CONN, id: "old", name: "same host" },                  // devbox already exists
+    { host: "gpu-box", roots: ["/srv/src"], providers: ["plugin:gw"], caps: [], command_groups: ["docs-search"] },
+    { host: "bad host", roots: ["/x"] },
+  ]);
+  assert.equal(r.list.length, 2);
+  assert.deepEqual(r.added, ["gpu-box"]);
+  assert.equal(r.skipped.length, 2);
+  const g = r.list.find((c) => c.host === "gpu-box");
+  assert.notEqual(g.id, "old"); assert.deepEqual(g.command_groups, ["docs-search"]);
+  assert.throws(() => R.mergeConnections(existing, { not: "a list" }));
+});
+
+test("command groups: validated, passed as --command-group, part of the launch id only when set", () => {
+  const c = R.validateConnection({ ...CONN, command_groups: ["docs-search", "docs-search", "code-search"] });
+  assert.deepEqual(c.command_groups, ["docs-search", "code-search"]);
+  const s = R.backendScript({ sha: "a".repeat(64), conn: c, python: "/usr/bin/python3", launch: "x" });
+  assert.match(s, /'--command-group' 'docs-search' '--command-group' 'code-search'/);
+  assert.notEqual(R.launchId("a".repeat(64), c), R.launchId("a".repeat(64), { ...c, command_groups: [] }));
+  assert.throws(() => R.validateConnection({ ...CONN, command_groups: ["rm -rf"] }));
 });

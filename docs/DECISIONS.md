@@ -6,6 +6,111 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-035 · 2026-12-09 · One window for every machine; managing connections; read-only command groups
+**Decision:** the desktop app shows codebases from this Mac and every connected dev box in **one
+window**, with one codebase list grouped by machine. Each codebase stays on its own machine.
+- **Routing is done by the app, not the page.** The window loads from the fixed origin
+  `codeviz-app://app` (a privileged Electron scheme). Main forwards `/b/<connection id>/...` to that
+  box's tunnel, adding its token, and everything else to the local backend. The page never sees a
+  token, and a token header from the page is dropped. The UI's `api()` prefixes calls with the
+  selected codebase's machine. A fixed origin also makes page settings survive restarts: the old
+  `127.0.0.1:<random port>` origin silently reset them on every launch.
+- **Data and AI stay with the code.** A box codebase is indexed, stored and explained on its box with
+  that box's approved providers. The Model / Chat agent settings are **per machine** (stored per
+  machine in the page; Settings → Model has a Machine selector), they switch when you pick a
+  codebase, and the model pill names the machine.
+- **Status is per machine** (`connecting`, `connected`, `reconnecting`, `signed-out`, `offline`). Only
+  that machine's codebases show "isn't connected · Connect" or "Sign in again"; requests to it get a
+  503 with `error_info.kind = "backend_offline"`, which error cards turn into a Connect button.
+- **Add codebase asks where** (This Mac: a folder or Git URL; a box: a folder there). Deep links carry
+  the machine: `#repo=<conn id>/<repo id>`, `#compare=<conn id>/<cid>`,
+  `codeviz://open?...&backend=<host, name or id>`, `--backend`. Links without one mean this Mac.
+- **Cross-machine comparisons** (the user's choice): built **on this Mac** from each box codebase's
+  **snapshot** — its top-level diagram (drawn by AI on its own box first if missing) and code
+  structure (module paths, imports, class/function names and lines, content hashes), with **no
+  file contents, docstrings or READMEs** (`GET /api/repos/{rid}/snapshot`). Codeviz first checks that
+  an AI agent is available on this Mac (`provider_available`) and refuses with a clear card if not.
+  Chat for such a comparison can read code on this Mac only; box codebases are summary-only, and the
+  agent is told so. Same-machine comparisons still run on that machine.
+- **Managing connections:** edit every field. Saving changed folders, providers or permissions on a
+  connected box restarts its backend immediately, so narrowing takes effect even for open codebases;
+  the card shows what the box allows right now. Also: Connect / Disconnect / Sign in again, last
+  connect time, Duplicate, Remove (optionally stopping Codeviz on the box and deleting `~/.codeviz`
+  there, after confirmation), Export / Import (no secrets), one connection per host (a second is
+  refused with a message). "Own window" keeps the D-030 one-window-per-box mode as an option.
+- **Read-only command groups**, separate from shell. Some internal-docs or code-search tools are
+  CLIs rather than MCP servers. Plugins (protocol 1.2) declare `command_groups: [{id, label,
+  commands: [prefixes]}]`. The user approves groups in Settings → Model; on a box the connection
+  must also allow them (`--command-group`; none by default). Approved groups reach the plugin as
+  `capabilities.command_groups` + `capabilities.commands`; the example plugin turns them into
+  `Bash(<prefix>:*)` rules under `dontAsk`. Verified live: an approved `git log …` ran and `ls /`
+  was refused.
+- **Smaller:** symlinked source paths resolve to the real folder, and refusals name it. The MCP list
+  parser (built-in and example) only accepts `name: target - <symbol> Status` lines, ignoring banner
+  and warning lines.
+
+**Why:** feedback from using a real dev box. Switching windows between a Mac repo and a box folder,
+connections that couldn't be changed after setup, and docs search that is a CLI rather than MCP.
+**Implications:**
+- New desktop IPC: `backends.list/connect/disconnect/onChange`, `connections.exportAll/importAll`,
+  `remove(id, {purge})`.
+- New routes: `GET /api/repos/{rid}/snapshot`; `POST /api/comparisons` accepts
+  `members` + `order` (cross-machine).
+- `Provider.chat` capabilities may carry `command_groups`.
+- Backward compatible: saved codebases, connections, comparisons and data folders load unchanged;
+  links without a machine mean this Mac; plugins without groups are unaffected.
+- One-time effects: page settings start fresh once, because the origin changed; box backends
+  restart once when command groups are first set.
+- Verified end to end in the real desktop app against a real `sshd`: one list across machines,
+  routing, a forged token ignored, per-machine offline banner and reconnect, edit → restart, a
+  duplicate host refused, a box deep link, and the own-window option.
+
+## D-034 · 2026-12-09 · Comparing 2-3 codebases (matrix + chat), incl. forks and out-of-tree code
+**Decision:** a **Compare** button (top bar) picks 2-3 codebases already in Codeviz; the first is
+the **base**. The comparison view is a quiet matrix: rows are roles the codebases have (request
+intake, scheduling, KV cache…), columns are the codebases, each cell holds that codebase's
+top-level parts (coloured pills that open its diagram) and a short note; each row has a status chip
+and a one-line key difference. A right panel shows **Details** (0-3 design choices per row: each
+codebase's pick, verified code links, the tradeoff) and **Chat** (one conversation per comparison,
+aware of the selected row). Phase 3 ("compare deeper", next diagram level) is deferred: designs
+diverge too much below the top level to line up mechanically.
+- **Relation, measured not guessed** (`codeviz/compare.py`, no LLM): **fork** when at least 30% of
+  modules exist in both (per base part: identical / changed / only-in-one counts by content hash);
+  **extension** when one codebase imports the other from at least 5% of its Python modules or
+  subclasses at least 3 of its classes (per base part: imported modules/symbols, subclasses) — the
+  out-of-tree case; otherwise **independent**, noting any small borrowing (verified on SGLang vs
+  vLLM: SGLang imports vLLM from 7 of 4,969 modules, which a fixed "5 imports" threshold first
+  mislabelled as an extension). The evidence goes into the prompt and decides row order: fork →
+  changed first, extension → extended first, unchanged roles collapsed under "N unchanged · show".
+- **Matrix generation:** one structured call over each codebase's saved top-level diagram (+ a
+  short outline); a missing top level is generated first; indexes from before this change are
+  re-indexed once (they lack `ext_import_paths`, the new full external import paths). Part ids
+  are kept only if real; every code locator is verified against the right index (dropped if not);
+  the job log says "Verified N of M code references".
+- **Chat over all codebases:** CLI agents get every folder (`Provider.chat(..., extra_dirs=)` →
+  `--add-dir`), API providers get repo-tagged tools (`MultiRepoTools`, a `codebase` argument).
+  Answers tag code as `<key>:path:line` / `<key>:Symbol`; the UI links those (and untagged names
+  that exist in exactly one codebase) into that codebase's code browser, tinted with its colour.
+  Plugins receive `workdirs` in chat requests (optional to honour).
+- **Remote dev boxes:** comparisons run where the code is, so all compared codebases must be on the
+  same backend. A dev box often can't reach public Git hosts, so a dev-box window can **copy a
+  codebase from this Mac** (compare picker → "Copy a codebase from this Mac…"): tracked files of the
+  git checkout (no `.git`, no ignored build output) plus `.codeviz-source.json` (name, origin
+  without credentials, revision) are streamed over the existing SSH connection into
+  `~/.codeviz/imports/<name>-<id>` (always an approved source folder; replaced atomically on
+  re-copy; 1 GB limit). The box records the copy's revision (`vcs: "copy"`). Copies only go Mac →
+  box; nothing from the box is stored on the Mac.
+- Storage: `comparisons/<cid>.json` + `.chat.json` in the data folder (cid = hash of the ordered
+  repo ids); a comparison is marked **stale** (Rebuild) when a codebase's top level was regenerated.
+  Comparison chats appear in Recent conversations of every compared codebase.
+
+**Why:** the user wants to compare codebases at a high level — notably an out-of-tree variant
+against its open-source base, where the variant only exists on a remote dev box.
+**Implications:** new route family `/api/comparisons…`; `Provider.chat` gained `extra_dirs`
+(optional; plugins and older Python plugins keep working); the dev-box backend now always has
+`~/.codeviz/imports` as a source folder (one-time backend restart after updating: the launch id
+includes an "imports-1" marker). Existing data is untouched; comparisons are additive.
+
 ## D-033 · 2026-12-09 · MCP server allowlist for the chat agent
 **Decision:** the chat agent's MCP switch can be narrowed to named servers.
 - **Where it's set:** Settings → Model → Chat agent lists the servers the provider's CLI would load (`POST /api/mcp-servers`: `claude mcp list`, `codex mcp list --json`, or a plugin's `mcp_servers` op), with "All of the CLI's servers" (default, the previous behaviour) or "Only the ones I pick". A remote connection can also carry a server list (`--mcp-server NAME`, Settings → Connections), which narrows the pick or supplies it.

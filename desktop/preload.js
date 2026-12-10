@@ -1,5 +1,5 @@
 // Marks the page as running inside the desktop app (CSS leaves room for the traffic lights and
-// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.onConnState` / `.retryConnection` / `.update` to the page.
+// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.backends` / `.onConnState` / `.retryConnection` / `.importList` / `.importCodebase` / `.update` to the page.
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
@@ -13,13 +13,25 @@ contextBridge.exposeInMainWorld("codevizDesktop", {
   connections: {
     list: () => ipcRenderer.invoke("codeviz:conn-list"),
     save: (c) => ipcRenderer.invoke("codeviz:conn-save", c),
-    remove: (id) => ipcRenderer.invoke("codeviz:conn-remove", String(id)),
+    remove: (id, opts) => ipcRenderer.invoke("codeviz:conn-remove", String(id), { purge: !!opts?.purge }),
+    exportAll: () => ipcRenderer.invoke("codeviz:conn-export"),
+    importAll: () => ipcRenderer.invoke("codeviz:conn-import"),
     open: (id) => ipcRenderer.invoke("codeviz:conn-open", String(id)),
     onProgress: (cb) => ipcRenderer.on("codeviz:conn-progress", (_e, p) => cb(p)),
   },
   // In a remote window: tunnel state changes ("reconnecting" / "connected").
   onConnState: (cb) => ipcRenderer.on("codeviz:conn-state", (_e, s) => cb(s)),
-  retryConnection: () => ipcRenderer.invoke("codeviz:conn-retry"),
+  retryConnection: (id) => ipcRenderer.invoke("codeviz:conn-retry", id),
+  // One window, several machines (D-035).
+  backends: {
+    list: () => ipcRenderer.invoke("codeviz:backends"),
+    connect: (id) => ipcRenderer.invoke("codeviz:backend-connect", String(id)),
+    disconnect: (id) => ipcRenderer.invoke("codeviz:backend-disconnect", String(id)),
+    onChange: (cb) => ipcRenderer.on("codeviz:backends", (_e, list) => cb(list)),
+  },
+  // Dev-box windows: copy a codebase from this Mac to the box (D-034).
+  importList: () => ipcRenderer.invoke("codeviz:import-list"),
+  importCodebase: (repoId, backendId) => ipcRenderer.invoke("codeviz:import", String(repoId), backendId ? String(backendId) : null),
   // Updates (Settings → Updates): info, check GitHub, install ("install" swaps the app and
   // relaunches; "download" saves the zip to Downloads), and download progress events.
   update: {

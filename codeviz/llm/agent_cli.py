@@ -104,7 +104,7 @@ class AgentCLIProvider(Provider):
             except (ValueError, json.JSONDecodeError) as e2:
                 raise ProviderError(f"{self.NAME} did not return valid JSON: {e2}") from e2
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
         if not workdir:
             raise ProviderError(f"{self.NAME} provider needs the repository directory (workdir).")
         c = caps(capabilities)
@@ -112,8 +112,13 @@ class AgentCLIProvider(Provider):
                                   ("run shell commands (cd into the repository first)", c["shell"])) if on]
         note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use your built-in file "
                 f"tools (read, search, list) on it" + (f"; you may also {', '.join(extras)}" if extras else
-                "; do not modify anything") + ". Refer to files by paths RELATIVE to the repository root.")
-        res = self._exec(transcript(history), system + note, None, workdir, emit, c)
+                "; do not modify anything") + ". Refer to files by paths RELATIVE to the repository root."
+                + (f" Other codebases you can read the same way: {', '.join(extra_dirs)}." if extra_dirs else ""))
+        self._extra_dirs = list(extra_dirs or [])        # compared codebases (D-034), see command()
+        try:
+            res = self._exec(transcript(history), system + note, None, workdir, emit, c)
+        finally:
+            self._extra_dirs = []
         return res.text.strip()
 
     # ------------------------------------------------------------ shared machinery
@@ -227,6 +232,8 @@ class CodexProvider(AgentCLIProvider):
         c = caps(c)
         argv = [self.binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                 "-s", "danger-full-access" if c["shell"] else "read-only", "-C", cwd, *self._model_flag("-m")]
+        for d in getattr(self, "_extra_dirs", []):       # compared codebases (D-034)
+            argv += ["--add-dir", d]
         if c["web"]:
             argv.append("--search")
         if not c["mcp"]:
@@ -311,6 +318,8 @@ class AntigravityProvider(AgentCLIProvider):
             argv += ["--json-schema", json.dumps(schema)]
         if workdir:
             argv += ["--add-dir", workdir]
+            for d in getattr(self, "_extra_dirs", []):
+                argv += ["--add-dir", d]
         return Invocation(argv)
 
     def parse(self, lines, workdir, emit):
@@ -370,6 +379,8 @@ class GrokProvider(AgentCLIProvider):
         argv += ["--tools", tools]
         if workdir:
             argv += ["--add-dir", workdir]
+            for d in getattr(self, "_extra_dirs", []):
+                argv += ["--add-dir", d]
         if self.cfg.effort:
             argv += ["--reasoning-effort", self.cfg.effort]
         return Invocation(argv, files={"prompt.md": prompt})
