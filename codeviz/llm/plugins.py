@@ -16,6 +16,10 @@ Plugins live in a plugins folder (default `<CODEVIZ_HOME>/plugins`, plus any pat
    Protocol 1.1 (D-026) adds `capabilities` to chat requests: what the user enabled for the chat
    agent, limited to what the manifest declares in `"capabilities": ["web", "mcp", "shell"]`.
    1.0 plugins get 1.0 requests (no capabilities) and are offered as read-only.
+   Protocol 1.2 (D-032): a manifest with `"mcp_allowlist": true` promises to load only the MCP
+   servers named in `capabilities.mcp_servers` (absent = all its servers), and answers
+       mcp_servers: {"protocol", "op": "mcp_servers"} -> {"ok": true, "servers": [{"name", "status"}]}
+   so the user can see and pick them. Without it, MCP is off whenever the user picked servers.
        errors:     {"ok": false, "error": "..."} or a non-zero exit (stderr tail is shown)
    Each stderr line is streamed to the UI as progress. Chat agents must read the code in
    `workdir` themselves, read-only (as Claude Code / Codex-style CLIs do).
@@ -38,10 +42,10 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .providers import CAPABILITIES, Provider, ProviderConfig, ProviderError, caps, inline_schema
+from .providers import CAPABILITIES, Provider, ProviderConfig, ProviderError, caps, inline_schema, mcp_allowlist
 
 PROTOCOL = "codeviz-provider/1"          # oldest supported
-PROTOCOLS = ("codeviz-provider/1", "codeviz-provider/1.1")
+PROTOCOLS = ("codeviz-provider/1", "codeviz-provider/1.1", "codeviz-provider/1.2")
 LATEST = PROTOCOLS[-1]
 TIMEOUT_S = 45 * 60
 
@@ -59,10 +63,12 @@ class PluginInfo:
     env: dict = field(default_factory=dict)
     protocol: str = PROTOCOL
     capabilities: list[str] = field(default_factory=list)   # chat agent capabilities it supports
+    mcp_allowlist: bool = False     # 1.2: honours capabilities.mcp_servers and answers op "mcp_servers"
 
     def preset(self) -> dict:
         return {"id": f"plugin:{self.id}", "label": f"{self.label} (plugin)", "kind": "plugin",
                 "plugin": self.id, "base_url": None, "api_key_env": None, "capabilities": list(self.capabilities),
+                "mcp_allowlist": self.mcp_allowlist,
                 "model": self.models[0] if self.models else "default", "effort": "",
                 "key_optional": True, "note": self.note or f"{self.type} plugin · {self.path}"}
 
@@ -116,7 +122,8 @@ def _load_command(path: Path) -> PluginInfo:
         return PluginInfo(id=pid, label=m.get("label", pid), type="command", path=str(path),
                           models=list(m.get("models") or ["default"]), note=m.get("note", ""),
                           command=cmd, env=dict(m.get("env") or {}), protocol=proto,
-                          capabilities=_declared_caps(m) if proto != PROTOCOL else [])
+                          capabilities=_declared_caps(m) if proto != PROTOCOL else [],
+                          mcp_allowlist=bool(m.get("mcp_allowlist")) and proto == "codeviz-provider/1.2")
     except Exception as e:
         return PluginInfo(id=pid, label=pid, type="command", path=str(path), error=f"{type(e).__name__}: {e}")
 
@@ -142,7 +149,7 @@ def _load_python_meta(path: Path) -> PluginInfo:
         pid = meta.get("id") or pid
         return PluginInfo(id=pid, label=meta.get("label", pid), type="python", path=str(path),
                           models=list(meta.get("models") or ["default"]), note=meta.get("note", ""),
-                          capabilities=_declared_caps(meta))
+                          capabilities=_declared_caps(meta), mcp_allowlist=bool(meta.get("mcp_allowlist")))
     except Exception as e:
         return PluginInfo(id=pid, label=pid, type="python", path=str(path), error=f"{type(e).__name__}: {e}")
 
@@ -172,9 +179,11 @@ def _adapt_chat(provider: Provider, info: PluginInfo) -> None:
     def chat(system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None):
         if not takes_caps:
             return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns)
-        allowed = {k: v for k, v in caps(capabilities).items() if k in info.capabilities}
+        allowed = caps({k: v for k, v in caps(capabilities).items() if k in info.capabilities})
+        if allowed["mcp"] and mcp_allowlist(capabilities) is not None:
+            allowed["mcp_servers"] = mcp_allowlist(capabilities)
         return orig(system, history, tools, run_tool, emit, workdir=workdir, max_turns=max_turns,
-                    capabilities=caps(allowed))
+                    capabilities=allowed)
     provider.chat = chat
 
 
@@ -201,10 +210,22 @@ class CommandProvider(Provider):
                "messages": [{"role": m["role"], "content": m["content"]} for m in history]}
         if self.info.protocol != PROTOCOL:               # 1.1+: only what the plugin declared
             req["capabilities"] = caps({k: v for k, v in caps(capabilities).items() if k in self.info.capabilities})
+            if req["capabilities"]["mcp"] and self.info.mcp_allowlist and mcp_allowlist(capabilities) is not None:
+                req["capabilities"]["mcp_servers"] = mcp_allowlist(capabilities)      # 1.2
         out = self._run(req, emit)
         if not isinstance(out.get("text"), str):
             raise ProviderError(f"Plugin '{self.info.id}' returned no 'text' for chat")
         return out["text"]
+
+    def list_mcp_servers(self) -> list[dict] | None:
+        if not self.info.mcp_allowlist:
+            return None
+        try:
+            out = self._run({"op": "mcp_servers"}, lambda _line: None)
+        except ProviderError:
+            return None
+        return [{"name": str(x.get("name")), "status": str(x.get("status", ""))}
+                for x in out.get("servers") or [] if isinstance(x, dict) and x.get("name")]
 
     def _run(self, req: dict, emit) -> dict:
         req = {"protocol": self.info.protocol, "model": self.cfg.model or "default", "effort": self.cfg.effort, **req}

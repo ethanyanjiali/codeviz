@@ -18,6 +18,7 @@ stream: `command()` and `parse()`. Adding another CLI = one small subclass + a P
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from .providers import Provider, ProviderConfig, ProviderError, _extract_json, caps, inline_schema
+from .providers import mcp_allowlist, Provider, ProviderConfig, ProviderError, _extract_json, caps, inline_schema
 
 TIMEOUT_S = 45 * 60
 
@@ -131,7 +132,7 @@ class AgentCLIProvider(Provider):
               c: dict | None = None) -> CLIResult:
         self._require()
         with tempfile.TemporaryDirectory(prefix=f"codeviz-{self.BINARY}-") as cwd:
-            inv = self.command(prompt, system, schema, workdir, cwd, caps(c))
+            inv = self.command(prompt, system, schema, workdir, cwd, {**caps(c), "mcp_servers": mcp_allowlist(c)})
             for name, content in inv.files.items():
                 Path(cwd, name).write_text(content)
             proc = subprocess.Popen(inv.argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -206,7 +207,23 @@ class CodexProvider(AgentCLIProvider):
     Billed to the ChatGPT plan (or API key) Codex is logged in with."""
     NAME, BINARY = "Codex", "codex"
 
+    def list_mcp_servers(self) -> list[dict] | None:
+        """`codex mcp list --json` (configured servers; no health check)."""
+        if not self.binary:
+            return None
+        try:
+            out = subprocess.run([self.binary, "mcp", "list", "--json"], capture_output=True, text=True, timeout=30).stdout
+            return [{"name": x["name"], "status": "enabled" if x.get("enabled", True) else "disabled"}
+                    for x in json.loads(out or "[]") if x.get("name")]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            return None
+
+    def _mcp_names(self) -> list[str] | None:
+        servers = self.list_mcp_servers()
+        return None if servers is None else [x["name"] for x in servers]
+
     def command(self, prompt, system, schema, workdir, cwd, c=None):
+        allow = mcp_allowlist(c)
         c = caps(c)
         argv = [self.binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                 "-s", "danger-full-access" if c["shell"] else "read-only", "-C", cwd, *self._model_flag("-m")]
@@ -214,6 +231,15 @@ class CodexProvider(AgentCLIProvider):
             argv.append("--search")
         if not c["mcp"]:
             argv += ["-c", "mcp_servers={}"]      # don't start the user's MCP servers
+        elif allow is not None:
+            # Only the approved servers (D-032): disable every other configured one. If the list
+            # can't be read, fail closed (no MCP at all).
+            names = self._mcp_names()
+            if names is None:
+                argv += ["-c", "mcp_servers={}"]
+            for n in names or []:
+                if n not in allow:
+                    argv += ["-c", f"mcp_servers.{_toml_key(n)}.enabled=false"]
         if self.cfg.effort:
             argv += ["-c", f"model_reasoning_effort={self.cfg.effort}"]
         files = {}
@@ -377,3 +403,8 @@ class GrokProvider(AgentCLIProvider):
 
 
 CLI_PROVIDERS = {"codex_cli": CodexProvider, "antigravity_cli": AntigravityProvider, "grok_cli": GrokProvider}
+
+
+def _toml_key(name: str) -> str:
+    """A TOML dotted-key segment for a server name (quoted unless it's a bare key)."""
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else json.dumps(name)

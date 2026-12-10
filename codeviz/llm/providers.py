@@ -59,11 +59,11 @@ class ProviderConfig:
 
 
 PRESETS = [
-    {"id": "claude_code", "capabilities": ["web", "mcp", "shell"], "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
+    {"id": "claude_code", "capabilities": ["web", "mcp", "shell"], "mcp_allowlist": True, "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
      "note": "Runs `claude -p` (diagrams read-only; chat uses the Chat agent tools below). Billed to whatever "
              "Claude Code is logged in with (/login with your Claude Pro/Max account); counts toward your plan's limits."},
-    {"id": "codex_cli", "capabilities": ["web", "mcp", "shell"], "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
+    {"id": "codex_cli", "capabilities": ["web", "mcp", "shell"], "mcp_allowlist": True, "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
      "note": "Runs `codex exec` (read-only sandbox, unless Shell is on for chat). Billed to whatever Codex is "
              "logged in with (`codex login`); counts toward your ChatGPT plan's limits."},
@@ -117,6 +117,21 @@ CAPABILITIES = ("web", "mcp", "shell")
 def caps(c: dict | None) -> dict:
     """Normalise a capabilities request: {"web", "mcp", "shell"} -> bools (missing = off)."""
     return {k: bool((c or {}).get(k)) for k in CAPABILITIES}
+
+
+def mcp_allowlist(c: dict | None) -> list[str] | None:
+    """Which MCP servers the chat agent may use (D-032): None = all of the CLI's servers (the
+    behaviour before D-032), a list = only these. Server names as the CLI lists them."""
+    v = (c or {}).get("mcp_servers")
+    if v is None:
+        return None
+    return [str(x).strip() for x in v if str(x).strip()][:50]
+
+
+def claude_mcp_rule(server: str) -> str:
+    """Claude Code permission rule matching every tool of one MCP server (`mcp__<server>`); the CLI
+    replaces characters outside [A-Za-z0-9_-] in server names with "_"."""
+    return "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", server)
 
 
 # ---------------------------------------------------------------- schema helpers
@@ -197,6 +212,11 @@ class Provider:
     def __init__(self, cfg: ProviderConfig):
         self.cfg = cfg
         self.last_model: str | None = None   # model id the last response came from (shown in the UI)
+
+    def list_mcp_servers(self) -> list[dict] | None:
+        """MCP servers the chat agent would load ([{"name", "status"}]), or None when this provider
+        can't list them (D-032)."""
+        return None
 
     def list_models(self) -> list[str]:
         raise NotImplementedError

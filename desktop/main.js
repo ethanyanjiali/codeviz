@@ -105,6 +105,26 @@ function loginShellPath() {
     .filter(Boolean).join(":");
 }
 
+// Package-index settings from the login shell (D-032). Building a dev-box bundle runs `uv` from
+// the app, which Finder starts without the shell's environment, so a private index (UV_INDEX_URL,
+// e.g. a devpi/Artifactory proxy), a client certificate it requires (SSL_CLIENT_CERT), custom CAs
+// or proxies set in ~/.zshrc would otherwise be missed. Only these names are copied.
+const INDEX_ENV = ["UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "UV_INDEX", "UV_NATIVE_TLS", "UV_KEYRING_PROVIDER",
+  "SSL_CLIENT_CERT", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+  "https_proxy", "http_proxy", "all_proxy", "no_proxy"];
+let indexEnvCache = null;
+function loginShellIndexEnv() {
+  if (indexEnvCache) return indexEnvCache;
+  indexEnvCache = {};
+  try {
+    const shellBin = process.env.SHELL || "/bin/zsh";
+    const script = INDEX_ENV.map((n) => `printf '__E__${n}=%s__E__\\n' "\${${n}-}"`).join("; ");
+    const out = execFileSync(shellBin, ["-ilc", script], { encoding: "utf8", timeout: 8000 });
+    for (const m of out.matchAll(/__E__([A-Za-z_]+)=(.*?)__E__/g)) if (m[2] && !process.env[m[1]]) indexEnvCache[m[1]] = m[2];
+  } catch { /* keep what the app has */ }
+  return indexEnvCache;
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -212,7 +232,7 @@ const writeConns = (list) => fs.writeFileSync(CONN_FILE, JSON.stringify(list, nu
 function runCmd(cmd, args, { input = null, timeout = 15 * 60 * 1000 } = {}) {
   return new Promise((resolve) => {
     shellPathCache = shellPathCache || loginShellPath();
-    const p = spawn(cmd, args, { env: { ...process.env, PATH: shellPathCache }, stdio: ["pipe", "pipe", "pipe"] });
+    const p = spawn(cmd, args, { env: { ...loginShellIndexEnv(), ...process.env, PATH: shellPathCache }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => p.kill(), timeout);
     p.stdout.on("data", (d) => { stdout += d; });
@@ -223,9 +243,38 @@ function runCmd(cmd, args, { input = null, timeout = 15 * 60 * 1000 } = {}) {
   });
 }
 
+// Directory for the shared SSH control sockets (D-032). macOS limits a socket path to 104 bytes
+// and ssh appends ".XXXXXXXXXXXXXXXX" while creating one, so the directory must be short and have
+// no spaces (the app data folder has both problems): ~/.codeviz/ssh, else /tmp/codeviz-<uid>.
+function controlPath() {
+  const candidates = [path.join(os.homedir(), ".codeviz", "ssh"), `/tmp/codeviz-${process.getuid()}`];
+  for (const dir of candidates) {
+    if (dir.length + 1 + 40 + 17 > 100 || /\s/.test(dir)) continue;          // %C is 40 hex chars
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.uid !== process.getuid()) continue;     // not a symlink, not someone else's
+      fs.chmodSync(dir, 0o700);
+      return path.join(dir, "%C");
+    } catch { /* try the next one */ }
+  }
+  return null;                                                            // no shared sign-in; plain ssh
+}
+
+// Opens Terminal for a box that wants a passcode or second factor after the key/certificate.
+function signInTerminal(host, cp) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codeviz-signin-"));
+  const file = path.join(dir, "Codeviz sign-in.command");
+  fs.writeFileSync(file, remote.signInScript(SSH, host, cp), { mode: 0o700 });
+  dlog(`remote: opening Terminal to sign in to ${host}`);
+  spawn("/usr/bin/open", ["-a", "Terminal", file], { detached: true, stdio: "ignore" }).unref();
+}
+
 function remoteIo(progress) {
   const uvBin = app.isPackaged && fs.existsSync(BUNDLED_UV) ? BUNDLED_UV : "uv";
   return {
+    controlPath: controlPath(),
+    signIn: async (host, cp) => signInTerminal(host, cp),
     ssh: (args, { input } = {}) => runCmd(SSH, args, { input }),
     spawnTunnel: (args) => {
       const p = spawn(SSH, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -240,6 +289,16 @@ function remoteIo(progress) {
   };
 }
 
+// Where a connection's progress lines go: Settings (the window that clicked Connect) and, while
+// reconnecting, the box's own window banner.
+function progressTo(sender, id) {
+  return (line) => {
+    if (sender && !sender.isDestroyed()) sender.send("codeviz:conn-progress", { id, line });
+    const s = remoteSessions.get(id);
+    if (s?.reconnecting && !s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state: "reconnecting", note: line });
+  };
+}
+
 function authorize(conn, id) {
   // Header on this window's session only, for this backend's address only. Re-registering
   // replaces the previous listener (the port can change after a reconnect).
@@ -249,7 +308,7 @@ function authorize(conn, id) {
   });
 }
 
-async function openRemote(id, progress) {
+async function openRemote(id, progress) {   // progress: see progressTo
   const saved = readConns().find((c) => c.id === id);
   if (!saved) throw new remote.RemoteError("Unknown connection");
   const existing = remoteSessions.get(id);
@@ -268,13 +327,24 @@ async function openRemote(id, progress) {
 
 function watchTunnel(s, id) {
   const t = s.conn.tunnel;
-  t.on("exit", async (code) => {
+  t.on("exit", (code) => {
     if (s.closing || s.conn.tunnel !== t) return;
     dlog(`remote ${id}: tunnel exited (${code}); reconnecting`);
-    const tell = (state, extra = {}) => { if (!s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state, ...extra }); };
-    tell("reconnecting");
+    reconnectLoop(s, id);
+  });
+}
+
+// Retries with backoff. A box that needs a passcode gets one Terminal sign-in per attempt (the
+// attempt waits for it); if that sign-in isn't finished, the loop stops and the window offers
+// "Sign in again" instead of opening Terminal windows forever.
+async function reconnectLoop(s, id) {
+  if (s.reconnecting) return;
+  s.reconnecting = true;
+  const tell = (state, extra = {}) => { if (!s.win.isDestroyed()) s.win.webContents.send("codeviz:conn-state", { state, ...extra }); };
+  tell("reconnecting");
+  try {
     for (let attempt = 0; !s.closing; attempt++) {
-      await new Promise((r) => setTimeout(r, Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))));
+      if (attempt) await new Promise((r) => setTimeout(r, Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))));
       if (s.closing) return;
       try {
         const oldUrl = s.conn.url;
@@ -286,10 +356,14 @@ function watchTunnel(s, id) {
         return;
       } catch (e) {
         dlog(`remote ${id}: reconnect failed: ${e.title || e.message}`);
+        if (e.kind === "second_factor" || e.kind === "host_key" || e.kind === "key_rejected") {
+          tell("signed-out", { error: e.title, hint: e.hint, kind: e.kind });
+          return;
+        }
         tell("reconnecting", { error: e.title || e.message });
       }
     }
-  });
+  } finally { s.reconnecting = false; }
 }
 
 // ------------------------------------------------------------ window
@@ -353,6 +427,13 @@ if (!app.requestSingleInstanceLock()) {
       return v;
     } catch (err) { throw wrapErr(err); }
   });
+  // From a box's own window: "Sign in again" after a reconnect stopped at a sign-in prompt.
+  ipcMain.handle("codeviz:conn-retry", (e) => {
+    for (const [id, s] of remoteSessions) {
+      if (!s.win.isDestroyed() && s.win.webContents === e.sender) { reconnectLoop(s, id); return true; }
+    }
+    return false;
+  });
   ipcMain.handle("codeviz:conn-remove", (e, id) => {
     if (!fromLocal(e)) return false;
     const s = remoteSessions.get(id);
@@ -362,7 +443,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   ipcMain.handle("codeviz:conn-open", async (e, id) => {
     if (!fromLocal(e)) return null;
-    const progress = (line) => { if (!e.sender.isDestroyed()) e.sender.send("codeviz:conn-progress", { id, line }); };
+    const progress = progressTo(e.sender, id);
     try { return await openRemote(id, progress); } catch (err) { dlog(`remote ${id}: ${err.title || err.message}`); throw wrapErr(err); }
   });
 

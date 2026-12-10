@@ -24,7 +24,8 @@ Codeviz asks providers for two things:
 | Operation | Input | Output |
 |---|---|---|
 | `structured` | system prompt, user prompt, JSON Schema | a JSON object matching the schema (used for diagram levels) |
-| `chat` | system prompt, conversation, `workdir` (repo root), `capabilities` (1.1) | a markdown reply (used for the Chat tab) |
+| `chat` | system prompt, conversation, `workdir` (repo root), `capabilities` (1.1; `mcp_servers` in 1.2) | a markdown reply (used for the Chat tab) |
+| `mcp_servers` (1.2, optional) | — | the MCP servers the wrapped CLI would load |
 
 For `chat`, the agent reads the code in `workdir` itself. By default it is **read-only**. With
 protocol `codeviz-provider/1.1` the request also says which **chat agent capabilities** the user
@@ -42,6 +43,25 @@ capabilities and must stay read-only.
 **Compatibility:** a manifest with `"protocol": "codeviz-provider/1"` keeps working unchanged: it
 gets 1.0 requests (no `capabilities`) and the UI offers it as read-only. Declare
 `"protocol": "codeviz-provider/1.1"` and `"capabilities": [...]` to opt in.
+
+### Limiting MCP to named servers (protocol 1.2)
+
+A CLI's MCP setup often mixes read-only servers (docs search, code search) with ones that change
+things (config editors, deploy or autoscaling tools). Users can pick which servers the chat agent
+may use (Settings → Model → Chat agent, and per connection on remote boxes; D-032). To take part,
+declare `"protocol": "codeviz-provider/1.2"` and `"mcp_allowlist": true`, then:
+
+1. **Honour `capabilities.mcp_servers`.** When present (only together with `"mcp": true`), it lists
+   the only MCP servers the agent may use; tools of every other server must be refused. When
+   absent, all of the CLI's servers are allowed (the 1.1 behaviour). For Claude Code-style CLIs:
+   `--permission-mode dontAsk --allowedTools <built-in tools…> mcp__<server>…` (server names with
+   characters outside `[A-Za-z0-9_-]` become `_`); for Codex-style CLIs: disable the others with
+   `-c mcp_servers.<name>.enabled=false`.
+2. **Answer `{"op": "mcp_servers"}`** with the CLI's servers, so the UI can show what the MCP switch
+   turns on: `{"ok": true, "servers": [{"name": "docs-search", "status": "Connected"}]}`.
+
+Without `mcp_allowlist`, Codeviz **fails closed**: whenever the user has picked servers, your plugin
+gets `"mcp": false` (it can't promise to limit them). 1.0/1.1 manifests are unaffected otherwise.
 
 ## Citing code in chat answers
 
@@ -65,7 +85,12 @@ box. Install the plugin in `~/.codeviz/data/plugins/` there; nothing on the Mac 
 - No API keys come from the Mac. Read credentials from the box's environment or the wrapped tool's
   own sign-in (e.g. its config file); declare `"api_key_env"`-style needs in your `note`.
 - Capabilities are capped by the connection: `shell` is never sent on a remote box, and `web` /
-  `mcp` only if the connection allows them. Your manifest stays the same; just honour the request.
+  `mcp` only if the connection allows them; a connection can also name the only MCP servers allowed
+  (sent as `capabilities.mcp_servers`, protocol 1.2). Your manifest stays the same; just honour the request.
+- Plugins load from `<CODEVIZ_HOME>/plugins`. The app starts the box backend with
+  `CODEVIZ_HOME=~/.codeviz/data` (also the default of `codeviz serve --remote`); a plain local-mode
+  backend started by hand (`codeviz --port …`) uses the folder it was started from unless you set
+  `CODEVIZ_HOME` (see docs/REMOTE.md → Run it by hand).
 - `workdir` is a path on the box. Don't assume macOS paths or tools (`open`, `pbcopy`, Homebrew).
 - The box may have no route to public APIs; that's what a plugin wrapping an approved local agent
   or gateway is for.
@@ -112,6 +137,11 @@ Requests (the `protocol` field echoes the version your manifest declares):
  "system": "...", "workdir": "/abs/path/to/repo",
  "capabilities": {"web": true, "mcp": false, "shell": false},
  "messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...]}
+
+{"protocol": "codeviz-provider/1.2", "op": "chat", ...,
+ "capabilities": {"web": false, "mcp": true, "shell": false, "mcp_servers": ["docs-search"]}, ...}
+
+{"protocol": "codeviz-provider/1.2", "op": "mcp_servers"}
 ```
 
 Responses:
@@ -119,6 +149,7 @@ Responses:
 ```json
 {"ok": true, "output": { ...object matching schema... }, "model": "codex-large-2026-11"}
 {"ok": true, "text": "markdown reply", "model": "codex-large-2026-11"}
+{"ok": true, "servers": [{"name": "docs-search", "status": "Connected"}]}
 {"ok": false, "error": "what went wrong"}
 ```
 

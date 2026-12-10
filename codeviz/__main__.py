@@ -2,7 +2,7 @@
 
     uv run codeviz [serve] [--port 8765] [--host 127.0.0.1]   start the web backend + UI
     codeviz serve --remote --token-file F --root DIR [--root DIR…] [--allow-provider P…]
-        [--caps web,mcp] [--run-dir D] [--port 0]
+        [--caps web,mcp] [--mcp-server NAME…] [--run-dir D] [--port 0]
         remote mode on a dev box (D-030): loopback only, token on every request, sources
         confined to the roots, approved providers only. Writes <run-dir>/server.json (0600).
     uv run codeviz open <path-or-git-url> [--path LEVEL] [--select PART]
@@ -95,7 +95,8 @@ def serve_remote(args) -> int:
     home = Path(os.environ.get("CODEVIZ_HOME", Path.home() / ".codeviz" / "data")).expanduser()
     cfg = RemoteConfig(token_file=Path(args.token_file).expanduser(), roots=args.root,
                        allow_providers=args.allow_provider or [],
-                       caps=[c for c in (args.caps or "").split(",") if c], run_dir=run_dir)
+                       caps=[c for c in (args.caps or "").split(",") if c], run_dir=run_dir,
+                       mcp_servers=args.mcp_server or None)
     settings = AppSettings(home)
     app = create_app(Store(settings.data_dir), JobManager(), home / "repos",
                      plugin_dirs=default_plugin_dirs(home), settings=settings, remote=cfg)
@@ -132,6 +133,8 @@ def main() -> None:
     sp.add_argument("--root", action="append", default=[], help="folder codebases must live under (repeatable)")
     sp.add_argument("--allow-provider", action="append", default=[], help="approved AI provider id (repeatable)")
     sp.add_argument("--caps", default="", help="chat capabilities allowed here: web,mcp (never shell)")
+    sp.add_argument("--mcp-server", action="append", default=[],
+                    help="MCP server the chat agent may use (repeatable; none given = all of the CLI's servers)")
     sp.add_argument("--run-dir", default="~/.codeviz/run")
     sp.add_argument("--port", dest="sport", type=int, default=None)
     sp.add_argument("--host", dest="shost", default=None)

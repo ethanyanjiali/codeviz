@@ -75,6 +75,13 @@ docs/PLAN-0.8.md).** Backend on the box over SSH (token, roots, approved provide
 without a package index, reconnect), Settings → Connections, chat answers link to code. Verified
 end-to-end with a stand-in ssh on this Mac; **not yet on a real Linux box** — next step is the test
 ladder in PLAN-0.8 (synthetic repo → small project → large repo). Phase 2/3 deferred.
+After 0.8.0 (unreleased): Recent conversations menu (D-031); first-real-dev-box fixes (D-032:
+shared SSH sign-in with Terminal passcode/second-factor flow, `-O forward` tunnel, kinds of SSH
+errors, `trap HUP` instead of nohup, package-index env from the login shell, FastAPI floor 0.165.2,
+search hardening); MCP server allowlist (D-033, plugin protocol 1.2). Real-SSH test rig: a
+user-level `sshd` on a high port with its own host key and authorized_keys (see D-032), not the
+stand-in `ssh` — the stand-in can't show multiplexing or sshd-specific behaviour. The passcode prompt
+itself still needs a box that really asks for one.
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

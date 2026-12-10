@@ -35,8 +35,12 @@ Put the plugin in: `{plugin_dir}`
 
 ## Acceptance checklist
 
-- [ ] `plugin.json` has a unique `id`, a `label`, `"protocol": "codeviz-provider/1.1"`, a `command`, `models`,
+- [ ] `plugin.json` has a unique `id`, a `label`, `"protocol": "codeviz-provider/1.2"`, a `command`, `models`,
       and `"capabilities"` listing what the wrapped agent can do: any of `"web"`, `"mcp"`, `"shell"`.
+- [ ] If the agent supports MCP: `"mcp_allowlist": true`, honour `capabilities.mcp_servers` (when present,
+      only those servers' tools may run; others refused), and answer `{{"op": "mcp_servers"}}` with
+      `{{"ok": true, "servers": [{{"name": ..., "status": ...}}]}}`. Without it, MCP is turned off whenever
+      the user picks servers.
 - [ ] `structured` returns `{{"ok": true, "output": <object matching the schema>}}` — validate before returning.
 - [ ] `chat` returns `{{"ok": true, "text": "<markdown>"}}`, reads code in `workdir`, and maps the request's
       `capabilities` to the agent's tools: web search/fetch only if `web`, its MCP servers only if `mcp`,

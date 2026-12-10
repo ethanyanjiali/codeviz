@@ -158,5 +158,30 @@ class Store:
         self._write(self._dir(repo_id) / "chats" / f"{path_key(path)}.json", rec)
         return rec
 
+    def list_chats(self, repo_id: str) -> list[dict]:
+        """Every non-empty conversation of a repo, newest first: {path, updated_at, count,
+        last_user, last_reply, view}. Chats saved before `updated_at` existed sort by file mtime."""
+        out = []
+        d = self._dir(repo_id) / "chats"
+        if not d.is_dir():
+            return out
+        for f in d.glob("*.json"):
+            try:
+                rec = self._read(f)
+            except (OSError, ValueError):
+                continue
+            msgs = (rec or {}).get("messages") or []
+            if not msgs:
+                continue
+            users = [m for m in msgs if m.get("role") == "user"]
+            bots = [m for m in msgs if m.get("role") == "assistant"]
+            out.append({"path": (rec.get("meta") or {}).get("path", ""),
+                        "updated_at": (rec.get("meta") or {}).get("updated_at") or f.stat().st_mtime,
+                        "count": len(users),
+                        "last_user": (users[-1].get("content", "") if users else "")[:200],
+                        "last_reply": (bots[-1].get("content", "") if bots else "")[:200],
+                        "view": users[-1].get("view", "") if users else ""})
+        return sorted(out, key=lambda c: -c["updated_at"])
+
     def delete_chat(self, repo_id: str, path: str) -> None:
         (self._dir(repo_id) / "chats" / f"{path_key(path)}.json").unlink(missing_ok=True)

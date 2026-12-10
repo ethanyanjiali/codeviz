@@ -161,3 +161,36 @@ def test_resolve_and_owner_routes(tmp_path, mini_repo, canned):
     o = c.get(f"/api/repos/{rid}/owner", params={"path": "src/mini/cache.py"}).json()
     assert [x["id"] for x in o["chain"]] == ["engine"]
     assert c.get(f"/api/repos/{rid}/code", params={"path": "engine"}).json()["folders"][0]["folder"] == "src/mini"
+
+
+def test_recent_chats_list_names_and_order(tmp_path, mini_repo, canned):
+    fake = FakeProvider(canned, reply="ok")
+    c = TestClient(create_app(Store(tmp_path / "data"), JobManager(), tmp_path / "clones",
+                              provider_factory=lambda cfg: fake))
+    rid = wait(c, c.post("/api/repos", json={"source": str(mini_repo)}).json())["repo_id"]
+    wait(c, c.post(f"/api/repos/{rid}/level", json={"provider": PROVIDER}).json())
+    assert c.get(f"/api/repos/{rid}/chats").json() == []
+    wait(c, c.post(f"/api/repos/{rid}/chat", json={"provider": PROVIDER, "path": "engine", "message": "how?"}).json())
+    wait(c, c.post(f"/api/repos/{rid}/chat", json={"provider": PROVIDER, "path": "", "view": "api",
+                                                  "message": "what is this?"}).json())
+    chats = c.get(f"/api/repos/{rid}/chats").json()
+    assert [x["path"] for x in chats] == ["", "engine"]                 # newest first
+    assert chats[0]["names"] == [] and chats[0]["view_names"] == ["API server"]
+    assert chats[1]["names"] == ["Engine"] and chats[1]["count"] == 1 and chats[1]["last_user"] == "how?"
+
+
+def test_search_ignores_ignore_files_above_the_codebase(tmp_path):
+    """A monorepo checkout can have ignore files above the codebase folder; they must not hide
+    the codebase's files from text search (D-032)."""
+    from codeviz.codebrowse import search
+    from codeviz.indexer import analyze_repo
+    mono = tmp_path / "mono"
+    proj = mono / "team" / "proj"
+    (proj / "pkg").mkdir(parents=True)
+    (proj / "pkg" / "__init__.py").write_text("")
+    (proj / "pkg" / "device.py").write_text("def pick_device():\n    return 'device'\n")
+    (mono / ".ignore").write_text("*\n")                     # hides everything under it from ripgrep
+    (mono / ".rgignore").write_text("team/\n")
+    index = analyze_repo(str(proj))
+    hits = search(index, "device")["hits"]
+    assert any(h["path"] == "pkg/device.py" for h in hits), hits

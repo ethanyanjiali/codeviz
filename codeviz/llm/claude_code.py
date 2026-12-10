@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 
-from .providers import Provider, ProviderConfig, ProviderError, caps, inline_schema
+from .providers import claude_mcp_rule, mcp_allowlist, Provider, ProviderConfig, ProviderError, caps, inline_schema
 
 READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]
 WEB_TOOLS = ["WebSearch", "WebFetch"]
@@ -57,15 +57,35 @@ class ClaudeCodeProvider(Provider):
         if not workdir:
             raise ProviderError("Claude Code provider needs the repository directory (workdir).")
         c = caps(capabilities)
+        allow = mcp_allowlist(capabilities) if c["mcp"] else None
         names = READ_ONLY_TOOLS + (WEB_TOOLS if c["web"] else []) + (["Bash"] if c["shell"] else [])
         note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use Claude Code's "
                 f"Read, Grep and Glob tools on it" + (", WebSearch/WebFetch for the web" if c["web"] else "")
                 + (", your MCP tools (e.g. internal docs)" if c["mcp"] else "")
                 + (", and Bash for commands (cd into the repository first)" if c["shell"] else "")
                 + ". Refer to files by paths RELATIVE to the repository root.")
-        cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"])
+        if allow is not None:
+            # Only the approved servers' tools may run (D-032): dontAsk + an explicit allow list
+            # instead of bypassPermissions, so other servers' tools (e.g. ones that change configs)
+            # are refused even though their servers start.
+            cmd = self.command(system + note, None, names, workdir, mcp=True, open_perms=False,
+                               allowed=names + [claude_mcp_rule(x) for x in allow])
+        else:
+            cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"])
         result = self._exec(cmd, self.transcript(history), workdir, emit)
         return str(result.get("result") or "").strip()
+
+    def list_mcp_servers(self) -> list[dict] | None:
+        """`claude mcp list` (it health-checks each server, so it can take a while)."""
+        if not self.binary:
+            return None
+        with tempfile.TemporaryDirectory(prefix="codeviz-cc-") as cwd:
+            try:
+                out = subprocess.run([self.binary, "mcp", "list"], cwd=cwd, capture_output=True, text=True,
+                                     timeout=120).stdout
+            except (OSError, subprocess.SubprocessError):
+                return None
+        return parse_claude_mcp_list(out)
 
     @staticmethod
     def transcript(history: list[dict]) -> str:
@@ -79,7 +99,7 @@ class ClaudeCodeProvider(Provider):
     # ------------------------------------------------------------ internals
 
     def command(self, system: str, schema_json: str | None, tools: list[str], workdir: str | None,
-                mcp: bool = False, open_perms: bool = False) -> list[str]:
+                mcp: bool = False, open_perms: bool = False, allowed: list[str] | None = None) -> list[str]:
         """`tools` = the built-in tools that exist in the session. MCP servers (the user's own
         Claude Code setup) load only with mcp=True. open_perms lets every available tool run
         without asking (needed for MCP tools and Bash); otherwise only `tools` may run."""
@@ -91,8 +111,8 @@ class ClaudeCodeProvider(Provider):
             cmd.append("--strict-mcp-config")
         if schema_json:
             cmd += ["--json-schema", schema_json]
-        if tools and not open_perms:
-            cmd += ["--allowedTools", *tools]
+        if (allowed or tools) and not open_perms:
+            cmd += ["--allowedTools", *(allowed or tools)]
         if workdir:
             cmd += ["--add-dir", workdir]
         if self.cfg.model and self.cfg.model != "default":
@@ -160,3 +180,16 @@ class ClaudeCodeProvider(Provider):
 def _auth_label(source) -> str:
     """Claude Code reports apiKeySource "none" when it runs on a claude.ai subscription login."""
     return "Claude subscription" if source in (None, "", "none") else f"API key ({source})"
+
+
+def parse_claude_mcp_list(out: str) -> list[dict]:
+    """Lines like `name: <command or URL> - ✔ Connected` (names may contain spaces)."""
+    servers = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or line.startswith("Checking") or ": " not in line or line.startswith("No MCP"):
+            continue
+        name, rest = line.split(": ", 1)
+        status = rest.rsplit(" - ", 1)[1].lstrip("✔✓✗✘⚠ ").strip() if " - " in rest else ""
+        servers.append({"name": name.strip(), "status": status})
+    return servers
