@@ -177,6 +177,7 @@ async function startBackend() {
     // Never write into the (signed, possibly read-only) app bundle: keep the venv in user data,
     // and install exactly the bundled lockfile.
     env.UV_PROJECT_ENVIRONMENT = path.join(DATA_DIR, "venv");
+    env.PYTHONPYCACHEPREFIX = path.join(DATA_DIR, "pycache");   // __pycache__ inside would break the signature (D-042)
     uvArgs.push("--frozen");
   }
   const log = fs.openSync(path.join(DATA_DIR, "backend.log"), "a");
@@ -321,7 +322,7 @@ function mcpCommand() {
     uvBin = dirs.map((d) => path.join(d, "uv")).find((f) => fs.existsSync(f)) || "uv";
   }
   const args = ["run", "--project", PROJECT_DIR, ...(USING_BUNDLE ? ["--frozen"] : []), "codeviz", "mcp"];
-  const env = USING_BUNDLE ? { UV_PROJECT_ENVIRONMENT: path.join(DATA_DIR, "venv") } : {};
+  const env = USING_BUNDLE ? { UV_PROJECT_ENVIRONMENT: path.join(DATA_DIR, "venv"), PYTHONPYCACHEPREFIX: path.join(DATA_DIR, "pycache") } : {};
   return { command: uvBin, args, env };
 }
 

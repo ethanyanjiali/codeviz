@@ -6,6 +6,25 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-042 · 2026-12-10 · Developer ID signing and notarization for releases
+**Why:** unsigned (ad-hoc) builds make macOS ask for approval in Privacy & Security on every new Mac and after
+in-app updates, and some managed Macs refuse them outright.
+**What:** `desktop/scripts/release.js` looks in the keychain at build time:
+- **"Developer ID Application" certificate found:** sign with hardened runtime and
+  `build/entitlements.mac.plist` (JIT and unsigned executable memory for V8; library validation off for the
+  bundled frameworks). The bundled `uv` is signed the same way.
+- **A `notarytool` keychain profile found** (`CODEVIZ_NOTARY_PROFILE`, default `codeviz`): notarize with
+  Apple, staple the ticket, then check with `stapler validate` and `spctl --assess` before zipping.
+- **Certificate but no profile:** the release stops (set `CODEVIZ_ALLOW_UNNOTARIZED=1` for a signed-only
+  local test build).
+- **No certificate:** ad-hoc build as before.
+
+The certificate name and team are never written into the repo. `npm run build` (local installs) stays ad-hoc.
+**Gotcha:** don't set `APPLE_KEYCHAIN` — with an explicit keychain path notarytool can't find the profile.
+**Gotcha fixed:** Python wrote `__pycache__` into `Contents/Resources/backend`, which invalidates the bundle
+signature. Bundled runs now set `PYTHONPYCACHEPREFIX=<data>/pycache` (backend and `codeviz mcp`), next to
+`UV_PROJECT_ENVIRONMENT=<data>/venv`. **Rule: a packaged app must never write inside its own bundle.**
+
 ## D-041 · 2026-12-09 · Codex: `--search` goes before `exec`
 **Decision:** the Codex provider passes `--search` as a top-level option (`codex --search exec …`).
 **Why:** Codex CLI 0.172 rejects `codex exec --search` ("unexpected argument '--search'"), so every

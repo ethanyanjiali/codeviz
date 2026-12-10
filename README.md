@@ -19,8 +19,8 @@ OpenRouter, Ollama, self-hosted vLLM/SGLang).
 ## Download (macOS, Apple Silicon)
 
 1. Get `Codeviz-<version>-mac-arm64.zip` from the [latest release](../../releases/latest) and unzip it.
-2. Move **Codeviz.app** to Applications. It is not notarized, so the first time right-click → **Open**
-   (or run `xattr -dr com.apple.quarantine /Applications/Codeviz.app`).
+2. Move **Codeviz.app** to Applications. From 0.10.1 it is signed and notarized by Apple, so it opens
+   normally. (Older releases were not: right-click → **Open** the first time.)
 3. Open it. Nothing else to install: the app carries its own [uv](https://docs.astral.sh/uv/),
    which downloads Python and the backend's packages on first launch (needs internet once; the
    splash screen says so while it works).

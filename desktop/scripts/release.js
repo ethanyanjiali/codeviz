@@ -35,7 +35,46 @@ function fetchUv() {
 }
 fetchUv();
 
-execFileSync("npx", ["electron-builder", "--mac", "--dir"], { cwd: here, stdio: "inherit" });
+// Signing + notarization (D-042). Found at build time from this Mac's keychain, never committed:
+// - a "Developer ID Application" certificate -> sign with hardened runtime (build/entitlements.mac.plist)
+// - a notarytool keychain profile (CODEVIZ_NOTARY_PROFILE, default "codeviz") -> notarize + staple.
+// No certificate: ad-hoc build as before (users must approve it once in Privacy & Security).
+// Certificate but no profile: stop, unless CODEVIZ_ALLOW_UNNOTARIZED=1 (local test builds).
+function developerId() {
+  const out = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
+  const m = out.match(/"Developer ID Application: ([^"]+)"/);
+  return m ? m[1] : null;
+}
+function hasNotaryProfile(profile) {
+  try { execFileSync("xcrun", ["notarytool", "history", "--keychain-profile", profile], { stdio: "ignore" }); return true; }
+  catch { return false; }
+}
+const ident = developerId();
+const profile = process.env.CODEVIZ_NOTARY_PROFILE || "codeviz";
+const ebArgs = ["electron-builder", "--mac", "--dir"];
+const ebEnv = { ...process.env };
+let notarize = false;
+if (ident) {
+  notarize = hasNotaryProfile(profile);
+  if (!notarize && process.env.CODEVIZ_ALLOW_UNNOTARIZED !== "1") {
+    console.error(`Signing certificate found but no notarytool profile "${profile}". Create it once with:\n` +
+      `  xcrun notarytool store-credentials ${profile} --apple-id <your Apple ID> --team-id <team id>\n` +
+      `or set CODEVIZ_ALLOW_UNNOTARIZED=1 for a signed-only local test build.`);
+    process.exit(1);
+  }
+  ebEnv.CSC_NAME = ident;
+  ebArgs.push("-c.mac.identity=" + ident, "-c.mac.hardenedRuntime=true",
+    "-c.mac.entitlements=build/entitlements.mac.plist", "-c.mac.entitlementsInherit=build/entitlements.mac.plist",
+    "-c.mac.notarize=" + notarize);
+  if (notarize) {
+    ebEnv.APPLE_KEYCHAIN_PROFILE = profile;
+    // No APPLE_KEYCHAIN: notarytool stores profiles where it finds them by default; a path breaks that.
+  }
+  console.log(`signing with Developer ID${notarize ? " + notarizing (takes a few minutes)" : " (NOT notarized)"}`);
+} else {
+  console.log("no Developer ID certificate: ad-hoc build (not notarized)");
+}
+execFileSync("npx", ebArgs, { cwd: here, stdio: "inherit", env: ebEnv });
 
 
 
@@ -44,6 +83,14 @@ const dir = fs.readdirSync(dist).find((d) => fs.existsSync(path.join(dist, d, "C
 const arch = dir.replace(/^mac-?/, "") || "x64";
 const uvInApp = path.join(dist, dir, "Codeviz.app", "Contents", "Resources", "vendor", "uv");
 console.log("bundled", execFileSync(uvInApp, ["--version"], { encoding: "utf8" }).trim());
+const appPath = path.join(dist, dir, "Codeviz.app");
+if (ident) {
+  execFileSync("codesign", ["--verify", "--deep", "--strict", appPath], { stdio: "inherit" });
+  if (notarize) {
+    execFileSync("xcrun", ["stapler", "validate", appPath], { stdio: "inherit" });
+    execFileSync("spctl", ["--assess", "--type", "execute", "-vv", appPath], { stdio: "inherit" });
+  }
+}
 const zip = path.join(dist, `Codeviz-${pkg.version}-mac-${arch}.zip`);
 if (fs.existsSync(zip)) fs.unlinkSync(zip);
 // ditto keeps the bundle's symlinks and metadata intact (plain zip breaks Electron apps).
