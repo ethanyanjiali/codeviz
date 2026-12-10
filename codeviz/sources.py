@@ -92,8 +92,27 @@ def classify_git_error(stderr: str, url: str) -> UserError:
     return UserError("git clone failed", "See the details below for git's own message.", detail, "git")
 
 
+def repair_git_config_env(env) -> None:
+    """Some tools pass git settings through GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n>
+    (e.g. an agent app setting `credential.<url>.helper` to "" to clear a helper). Launching an app
+    can drop the empty values, leaving a key without its value — and then *every* git command fails
+    with "missing config value GIT_CONFIG_VALUE_0" (D-039). Give such keys back their empty value;
+    stop the count at the first missing key."""
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        env.pop("GIT_CONFIG_COUNT", None)
+        return
+    for i in range(count):
+        if f"GIT_CONFIG_KEY_{i}" not in env:
+            env["GIT_CONFIG_COUNT"] = str(i)
+            return
+        env.setdefault(f"GIT_CONFIG_VALUE_{i}", "")
+
+
 def _git_env() -> dict:
     env = os.environ.copy()
+    repair_git_config_env(env)
     env["GIT_TERMINAL_PROMPT"] = "0"       # fail instead of waiting on an invisible prompt
     env["GCM_INTERACTIVE"] = "never"       # Git Credential Manager: same
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")

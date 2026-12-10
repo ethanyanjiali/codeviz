@@ -45,6 +45,7 @@ def test_cli_flags(tmp_path):
     ro, full = codex.command("p", "s", None, "/r", str(tmp_path), NONE), codex.command("p", "s", None, "/r", str(tmp_path), ALL)
     assert "read-only" in ro.argv and "--search" not in ro.argv and "mcp_servers={}" in ro.argv
     assert "danger-full-access" in full.argv and "--search" in full.argv and "mcp_servers={}" not in full.argv
+    assert full.argv.index("--search") < full.argv.index("exec")      # top-level option (D-041)
     agy = AntigravityProvider(cfg("antigravity_cli"))
     assert "--sandbox" in agy.command("p", "s", None, "/r", str(tmp_path), NONE).argv
     assert "--dangerously-skip-permissions" in agy.command("p", "s", None, "/r", str(tmp_path), ALL).argv

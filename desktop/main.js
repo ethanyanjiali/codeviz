@@ -14,6 +14,8 @@
 
 const { app, BrowserWindow, nativeTheme, shell, dialog, ipcMain, session, protocol, net: enet } = require("electron");
 const { spawn, execFileSync } = require("node:child_process");
+const http = require("node:http");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -208,7 +210,7 @@ async function startBackend() {
     if (!up && Date.now() > deadline) throw new Error("backend did not start in time");
     if (!up) await new Promise((r) => setTimeout(r, 250));
   }
-  fs.writeFileSync(DISCOVERY, JSON.stringify({ url, port, pid: process.pid, api: 1 }, null, 2));
+  writeDiscovery({ url, port });
   return url;
 }
 
@@ -217,6 +219,110 @@ function setSplash(text) {
   const js = `(() => { const el = document.getElementById("status"); if (el) el.textContent = ${JSON.stringify(text)}; })()`;
   const run = () => win && win.webContents.executeJavaScript(js).catch(() => {});
   if (win.webContents.isLoading()) win.webContents.once("did-finish-load", run); else run();
+}
+
+// Discovery file (docs/INTEGRATION.md): the local backend, and the agent gateway (D-038).
+let discovery = {};
+function writeDiscovery(extra) {
+  discovery = { ...discovery, ...extra, pid: process.pid, api: 1 };
+  fs.writeFileSync(DISCOVERY, JSON.stringify(discovery, null, 2));
+}
+
+// ------------------------------------------------------------ agent gateway (D-038)
+// A loopback HTTP server for other assistants (the `codeviz mcp` server, a knowledge app). It
+// requires the token in <userData>/agent-token (0600; Settings → Integrations can replace it) and
+// only forwards the read-mostly knowledge API (/api/kb/v1/...) and its job polling — nothing that
+// changes or deletes. Codebases on a dev box are reachable only while it is connected AND the user
+// switched on "Let tools on this Mac query this box" for that connection.
+const AGENT_TOKEN = path.join(DATA_DIR, "agent-token");
+let gatewayUrl = null;
+
+function agentToken({ rotate = false } = {}) {
+  if (!rotate) { try { const t = fs.readFileSync(AGENT_TOKEN, "utf8").trim(); if (t.length >= 32) return t; } catch { /* create */ } }
+  const t = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(AGENT_TOKEN, t + "\n", { mode: 0o600 });
+  fs.chmodSync(AGENT_TOKEN, 0o600);
+  return t;
+}
+
+function gatewayMachines() {
+  return [{ id: "local", label: "This Mac", state: baseUrl ? "connected" : "starting" },
+    ...readConns().filter((c) => c.share_with_tools).map((c) => ({ id: c.id, label: c.name || c.host, host: c.host,
+      state: remoteSessions.get(c.id)?.state || "offline" }))];
+}
+
+// Where to send a knowledge-API call for `machine`: {base, headers} or an error object.
+function gatewayTarget(machine) {
+  if (machine === "local") return baseUrl ? { base: baseUrl, headers: {} } : { status: 503, error: "Codeviz is starting" };
+  const c = readConns().find((x) => x.id === machine);
+  if (!c) return { status: 404, error: `Unknown machine '${machine}'` };
+  if (!c.share_with_tools) return { status: 403, error: `${c.name || c.host} isn't shared with tools`, hint: "Turn on \"Let tools on this Mac query this box\" for it in Codeviz → Settings → Connections." };
+  const s = remoteSessions.get(machine);
+  if (s?.state !== "connected" || !s.conn) return { status: 503, error: `${c.name || c.host} isn't connected`, hint: "Connect it in Codeviz first." };
+  return { base: s.conn.url, headers: { "X-Codeviz-Token": s.conn.token } };
+}
+
+async function gatewayHandle(req, res) {
+  const send = (status, body) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+  const fail = (status, error, hint = "") => send(status, { detail: error, error_info: { kind: "gateway", title: error, hint } });
+  const auth = String(req.headers.authorization || "");
+  const want = Buffer.from(`Bearer ${agentToken()}`), got = Buffer.from(auth);
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return fail(401, "Missing or wrong Codeviz agent token");
+  const u = new URL(req.url, "http://gateway");
+  const body = await new Promise((resolve) => { const chunks = []; req.on("data", (d) => chunks.push(d)); req.on("end", () => resolve(Buffer.concat(chunks))); });
+  const fwd = async (machine, apiPath) => {
+    const t = gatewayTarget(machine);
+    if (t.error) return { status: t.status, json: { detail: t.error, error_info: { kind: "gateway", title: t.error, hint: t.hint || "" } } };
+    const r = await fetch(t.base + apiPath, { method: req.method, headers: { "Content-Type": "application/json", ...t.headers },
+      body: ["GET", "HEAD"].includes(req.method) ? undefined : body });
+    return { status: r.status, json: await r.json().catch(() => ({})) };
+  };
+  try {
+    if (u.pathname === "/v1/health") return send(200, { ok: true, app: "codeviz", gateway: 1, machines: gatewayMachines() });
+    if (u.pathname === "/v1/codebases" && req.method === "GET") {
+      const machines = gatewayMachines(), all = [];
+      for (const m of machines.filter((x) => x.state === "connected")) {
+        const r = await fwd(m.id, "/api/kb/v1/codebases");
+        for (const cb of r.json.codebases || []) all.push({ ...cb, id: `${m.id}/${cb.id}`, machine: m.id, machine_label: m.label });
+      }
+      return send(200, { machines, codebases: all });
+    }
+    let m = /^\/v1\/codebases\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)(\/(?:overview|component|ask|walkthrough|walkthroughs|search|file|symbols))$/.exec(u.pathname);
+    if (m) {
+      if (req.method !== (["/ask", "/walkthrough"].includes(m[3]) ? "POST" : "GET")) return fail(405, `${req.method} isn't allowed here`);
+      const r = await fwd(m[1], `/api/kb/v1/codebases/${m[2]}${m[3]}${u.search}`);
+      return send(r.status, r.json);
+    }
+    m = /^\/v1\/jobs\/([A-Za-z0-9-]+)\/([A-Za-z0-9]+)$/.exec(u.pathname);
+    if (m && req.method === "GET") {
+      const r = await fwd(m[1], `/api/jobs/${m[2]}`);
+      return send(r.status, r.json);
+    }
+    return fail(404, "Not a Codeviz agent API path");
+  } catch (e) { return fail(502, `Couldn't reach the backend: ${e.message}`); }
+}
+
+async function startGateway() {
+  agentToken();
+  const port = await freePort();
+  const srv = http.createServer((req, res) => { gatewayHandle(req, res); });
+  await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+  gatewayUrl = `http://127.0.0.1:${port}`;
+  writeDiscovery({ agent_url: gatewayUrl, agent_token_file: AGENT_TOKEN });
+  dlog(`agent gateway on ${gatewayUrl}`);
+}
+
+// How other apps start `codeviz mcp` with this installation (Settings → Integrations).
+function mcpCommand() {
+  // An absolute path: apps launched from the Dock (and the agents they start) may not have uv on PATH.
+  let uvBin = app.isPackaged && fs.existsSync(BUNDLED_UV) ? BUNDLED_UV : "uv";
+  if (uvBin === "uv") {
+    const dirs = (shellPathCache || loginShellPath()).split(":");
+    uvBin = dirs.map((d) => path.join(d, "uv")).find((f) => fs.existsSync(f)) || "uv";
+  }
+  const args = ["run", "--project", PROJECT_DIR, ...(USING_BUNDLE ? ["--frozen"] : []), "codeviz", "mcp"];
+  const env = USING_BUNDLE ? { UV_PROJECT_ENVIRONMENT: path.join(DATA_DIR, "venv") } : {};
+  return { command: uvBin, args, env };
 }
 
 function stopBackend() {
@@ -511,11 +617,28 @@ function createWindow({ partition = null, title = "Codeviz", allowed = () => APP
 // ------------------------------------------------------------ lifecycle
 
 dlog(`launch ${app.getVersion()} argv=${JSON.stringify(process.argv.slice(1))}`);
+repairGitConfigEnv(process.env);
+
+// D-039: an app that launched us may pass git settings as GIT_CONFIG_COUNT/KEY_n/VALUE_n with some
+// values empty; launching can drop the empty ones, and git then refuses to run at all ("missing
+// config value GIT_CONFIG_VALUE_0"). Give such keys their empty value back (the backend, clones,
+// packing a codebase for a dev box and the agent CLIs all inherit this environment).
+function repairGitConfigEnv(env) {
+  const n = Number.parseInt(env.GIT_CONFIG_COUNT || "0", 10);
+  if (!Number.isFinite(n)) { delete env.GIT_CONFIG_COUNT; return; }
+  for (let i = 0; i < n; i++) {
+    if (!(`GIT_CONFIG_KEY_${i}` in env)) { env.GIT_CONFIG_COUNT = String(i); return; }
+    if (!(`GIT_CONFIG_VALUE_${i}` in env)) env[`GIT_CONFIG_VALUE_${i}`] = "";
+  }
+}
 if (!app.requestSingleInstanceLock()) {
   dlog("another instance holds the lock; handing over and quitting");
   app.quit();                                                // the running instance gets our argv
 } else {
-  app.setAsDefaultProtocolClient("codeviz");
+  // Only an installed app may claim codeviz:// links. A development or test run (`npx electron .`,
+  // CODEVIZ_USER_DATA) would register the generic Electron runtime from node_modules, and every
+  // codeviz:// link would then open a blank Electron window instead of Codeviz.
+  if (app.isPackaged && !process.env.CODEVIZ_USER_DATA) app.setAsDefaultProtocolClient("codeviz");
   app.on("second-instance", (_e, argv) => handleOpen(parseArgs(argv) || parseUrl(argv.find((a) => a.startsWith("codeviz:")) || "")));
   app.on("open-url", (e, url) => { e.preventDefault(); handleOpen(parseUrl(url)); });   // macOS URL scheme
   pendingOpen = parseArgs(process.argv);
@@ -646,6 +769,11 @@ if (!app.requestSingleInstanceLock()) {
     } catch (err) { throw wrapErr(err.title ? err : new remote.RemoteError("Not a Codeviz connections file", err.message)); }
   });
 
+  // Settings → Integrations (D-038).
+  ipcMain.handle("codeviz:integration-info", (e) => (fromLocal(e) ? {
+    gateway: gatewayUrl, tokenFile: AGENT_TOKEN, discovery: DISCOVERY, mcp: mcpCommand(), machines: gatewayMachines() } : null));
+  ipcMain.handle("codeviz:integration-rotate", (e) => { if (fromLocal(e)) agentToken({ rotate: true }); return true; });
+
   ipcMain.handle("codeviz:choose-folder", async () => {
     const r = await dialog.showOpenDialog(win, {
       title: "Choose where Codeviz keeps its data",
@@ -713,6 +841,7 @@ if (!app.requestSingleInstanceLock()) {
     pendingOpen = null;
     if (win) win.loadURL(`${APP_ORIGIN}/${req ? hashFor(req) : ""}`);
     broadcast();
+    startGateway().catch((e) => dlog(`agent gateway failed: ${e.message}`));
   });
 
   app.on("activate", () => { if (!win && baseUrl) { createWindow(); win.loadURL(`${APP_ORIGIN}/`); } });

@@ -257,3 +257,10 @@ test("command groups: validated, passed as --command-group, part of the launch i
   assert.notEqual(R.launchId("a".repeat(64), c), R.launchId("a".repeat(64), { ...c, command_groups: [] }));
   assert.throws(() => R.validateConnection({ ...CONN, command_groups: ["rm -rf"] }));
 });
+
+test("sharing a box with tools is opt-in per connection", () => {
+  assert.equal(R.validateConnection(CONN).share_with_tools, false);
+  assert.equal(R.validateConnection({ ...CONN, share_with_tools: true }).share_with_tools, true);
+  // not part of the launch id: toggling it never restarts the box backend
+  assert.equal(R.launchId("a".repeat(64), R.validateConnection(CONN)), R.launchId("a".repeat(64), R.validateConnection({ ...CONN, share_with_tools: true })));
+});
