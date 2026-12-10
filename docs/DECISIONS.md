@@ -6,6 +6,145 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-041 · 2026-12-09 · Codex: `--search` goes before `exec`
+**Decision:** the Codex provider passes `--search` as a top-level option (`codex --search exec …`).
+**Why:** Codex CLI 0.172 rejects `codex exec --search` ("unexpected argument '--search'"), so every
+Codex chat with Web on failed. Older CLIs accept the top-level placement too. A test pins the order;
+a real Codex chat with Web on was verified.
+
+## D-040 · 2026-12-09 · Walkthroughs: journeys, feature tours and change plans on the diagram
+**Decision:** a **Walkthroughs** button (top bar) asks for or suggests a walkthrough of the current
+diagram level, and plays it on that diagram.
+- **Kinds:**
+  - **journey:** what happens to an input from start to output, optionally under conditions such
+    as "a low-latency setup";
+  - **feature tour:** how something is integrated: what switches it on, the path with it on (steps
+    marked added/changed versus the default path) and its hook points;
+  - **change plan:** where a planned change would touch the code: ordered touch points, existing
+    examples to follow, risks.
+  Auto lets the AI choose.
+- **Playback:** involved components get numbered badges and everything else dims. The active
+  component glows (the view pans to keep it visible) and a pulse follows the hop along the existing
+  arrow, or a temporary curve where there is none. A step bar below shows the step (component,
+  action, hand-off, code links, note) with ◀ ▶ play and arrow keys, forks (pick a branch: the path
+  reroutes and rejoins), Details (the call trail, each hop with a code link), **Dive into step** and
+  **Ask**. The diagram is fitted above the bar.
+- **Dive into step:** generates a sub-walkthrough on that component's own diagram (mapping the level
+  first if needed), with the parent step's entry and hand-off as context. The bar shows "‹ parent ·
+  step N"; Esc or that button returns to the parent at the same step.
+- **Generation in two passes:** the chat agent traces the real code with read-only repo tools, then a
+  structured call lays it out (`Walkthrough`: kind, title, trigger, outcome, conditions, steps with
+  part/kind/action/detail/handoff/code/trail/note/diff, branches, risks). `postprocess` keeps only
+  the level's component ids and verified code locators, and remaps branch anchors.
+- **Storage:** `walkthroughs/<id>.json` (id = slug + hash of level, question, parent), cached, with
+  Regenerate keeping history. Suggestions are cached per level version.
+- **Exposed to other assistants:** `POST /api/kb/v1/codebases/{rid}/walkthrough` (text, not saved),
+  `GET …/walkthroughs`, the MCP tool `trace_walkthrough` and gateway paths.
+
+**Why:** the user wants to learn a codebase the way the "what happens when you type a URL" interview
+question works: an input's whole journey, its branches and the components along the way. They also
+want feature-integration and change-planning questions ("how is P/D disaggregation integrated?", "what
+would I touch for a MoE optimization on an ASIC?") without adding a separate cluttered view.
+**Verified live:** a journey of an SGLang chat completion came out as 12 steps across 5 components with
+4 forks (stream=false, speculative decoding, client disconnect, router), 19 verified code locations,
+in 145 s. Playback, forks, Details and fitting the diagram above the bar were checked in a browser.
+Dive into step is covered by tests; it hasn't been run with a real model yet.
+**Revised (D-040b, after first use):**
+- No kind picker: the AI decides journey, feature tour or change plan from the request.
+- Steps that happen **outside** the codebase (an engine it plugs into, a model, a client) are kept
+  as `outside` and drawn as dashed "outside this codebase" cards above the diagram. The fit makes
+  room for them.
+- Suggestions get **Other ideas**, which regenerates them while excluding titles already shown.
+- Fixed: starting a *suggested* walkthrough never handed the finished result to the player, so the
+  bar stayed on "Laying it out…" although the walkthrough was saved.
+- The busy bar shows elapsed time and offers **Run in background**, with a "ready · Show" notice
+  when it finishes.
+- The layout pass runs at low reasoning effort with a 10k outline instead of 30k.
+- Verified live: "how does MFlashKV integrate with SGLang and Kimi" became a feature tour in 68 s
+  (layout 24 s). It has outside steps for SGLang and the Kimi model and the right hardware
+  conditions, and is honest that the engine-side steps are inferred because the repo has no SGLang
+  code.
+
+**Revised again (D-040c, after first use):**
+- The walkthrough is a **full-height panel on the right** (like the component panel); the diagram on
+  the left is centered on the active component.
+- The panel pins the title, Starts/Ends, a collapsible **"Assumes…"** (conditions are short tags now,
+  not pill-styled sentences) and ◀ Step N of M ▶. All steps are a clickable timeline; the current
+  step is expanded with detail, hand-off, code, note, call trail, forks, Dive and Ask.
+- No play button (a fixed cadence doesn't fit learning); ◀ ▶ and the arrow keys.
+- **Ask about this step** parks the walkthrough, opens the component's chat with an "About step N"
+  chip, and the server attaches the step's full context (`ChatIn.about = {wid, step}` →
+  `walk_step_context`: detail, hand-off, code with paths, call trail, neighbours, assumptions). It is
+  saved with the message, so follow-ups keep it. A "Back to the walkthrough · step N" pill returns.
+  Clicking a component during a walkthrough parks it the same way.
+- **Zooming out of a dived step:** "‹ Back to … · step N" at the top of the panel, Esc, or the
+  diagram's breadcrumb all return to the parent walkthrough at the same step. **Exit walkthrough**
+  is a separate, labelled button.
+- **(D-040d) The walkthrough panel is on the LEFT**, so the component panel and chat stay open on the
+  right next to it. Ask about this step opens the chat there without hiding the walkthrough; closing
+  the chat leaves it. Clicking a component opens its panel the same way. While a walkthrough is open
+  it controls the dimming, and opening or closing the right panel re-centers the active component.
+  Esc closes the right panel first, then backs out of the walkthrough.
+- **Dive feedback and speed:** phases ("Mapping X's diagram first (1/2)…", "Tracing…", "Laying
+  it out…") with the timer; the inner trace starts from the parent step's call trail.
+
+## D-039 · 2026-12-09 · Repair incomplete inherited GIT_CONFIG_* settings
+**Decision:** at start-up, the desktop app (`repairGitConfigEnv`) and the backend
+(`repair_git_config_env`, also applied to every clone's environment) give each `GIT_CONFIG_KEY_<n>`
+without a `GIT_CONFIG_VALUE_<n>` an empty value. The count stops at the first missing key.
+**Why:** cloning any repository failed with "missing config value GIT_CONFIG_VALUE_0". Codeviz had
+been started from an environment where another app sets git options through `GIT_CONFIG_COUNT` /
+`KEY_n` / `VALUE_n`, some of them empty (clearing a credential helper). The empty values were lost
+when Codeviz was launched, and git refuses to run with a key but no value. Restoring the intended
+empty value keeps the other app's settings meaningful instead of dropping them.
+**Implications:** affects every git call Codeviz or its agents make (clones, revision checks, packing
+a codebase for a dev box). Covered by a test that reproduces the original failure with plain git.
+
+## D-038 · 2026-12-09 · Knowledge API, MCP server and agent gateway for other assistants
+**Decision:** other assistants can query Codeviz about codebases. The motivating client is the
+user's knowledge-management app, whose chat runs on the Codex CLI and helps discuss and plan
+projects.
+- **Knowledge API** (`codeviz/kb.py` + `/api/kb/v1/...` on every backend, Mac or box):
+  - **Instant, from saved data:** `codebases` (catalog with one-line summary), `overview` (README
+    gist without badges or HTML, components with what/interfaces/key code/packages, links,
+    coverage, diagram provenance) and `component` (one part, its sub-components, where its code
+    lives). Each returns JSON plus `markdown` for the model.
+  - **`ask`:** a job that runs the existing chat agent read-only over the code (optionally focused
+    on a component) and returns an answer with `path:line` citations. **Not saved** (the user's
+    choice). Default provider: the first one that works on that machine (`default_provider_cfg`).
+  - **Lookups:** `search`, `file` (≤400 numbered lines), `symbols`.
+- **`codeviz mcp`** (`codeviz/mcp_server.py`, stdio, standard library only): tools `list_codebases`,
+  `codebase_overview`, `component_detail`, `ask_codebase` (waits up to 240 s, then returns a job id
+  for `get_answer`), `search_code`, `read_code`, `find_symbol`. It prefers the desktop gateway (Mac
+  + shared boxes), falls back to the local backend, and otherwise starts a headless one.
+- **Agent gateway** (desktop `main.js`): a loopback HTTP server under `/v1/...`.
+  - **Auth:** `Authorization: Bearer` with the token in `<userData>/agent-token` (0600; "New access
+    token" in Settings → Integrations).
+  - **Scope:** forwards only knowledge-API paths, with GET (POST only for `ask`) and job polling.
+  - **Machines:** ids are `<machine>/<repo>`. A box is reachable only while connected **and** its
+    connection has `share_with_tools` (new switch, off by default).
+  - **Discovery:** the file gains `agent_url` and `agent_token_file`.
+- **Settings → Integrations:** gateway status, which machines tools can reach, copy-paste setup for
+  Codex (`[mcp_servers.codeviz]`, absolute `uv` path, `tool_timeout_sec = 300`), Claude Code and
+  generic MCP JSON, plus "Copy instructions for an agent" for a native tool
+  (docs/integrations/NATIVE-TOOL.md).
+
+**Why:** the user wants their knowledge app's LLM to pull codebase knowledge into project and
+planning discussions, both summaries and specific implementation questions. MCP needs no changes in
+that app (its chat inherits Codex's MCP servers); the gateway enables a native tool the user may add
+there.
+**Verified:**
+- The real Claude Code CLI as an MCP client listed codebases from the Mac and a box, and found a
+  symbol on the box.
+- An `ask_codebase` on SGLang answered correctly in 17 s, with citations.
+- Gateway: no or wrong token → 401, unshared or offline box → 403/503, other paths and methods
+  refused, token file 0600.
+**Implications:**
+- The local backend's API stays unauthenticated on loopback as before; the gateway is the
+  authenticated door, and the only one to dev boxes.
+- Box answers, as text, leave the box for the asking app, which is why sharing is per connection
+  and opt-in.
+
 ## D-037 · 2026-12-09 · Re-index when the indexer changes; past conversations; chats follow renamed parts
 **Decision:**
 - **Indexer version.** Every index records `indexer_version` (`INDEXER_VERSION`, now 2 = D-036).

@@ -5,6 +5,9 @@
         [--caps web,mcp] [--mcp-server NAME…] [--command-group ID…] [--run-dir D] [--port 0]
         remote mode on a dev box (D-030): loopback only, token on every request, sources
         confined to the roots, approved providers only. Writes <run-dir>/server.json (0600).
+    uv run codeviz mcp
+        MCP server on stdio for other assistants (D-038): codebases, overviews, components,
+        questions answered from the code, search / read / symbols.
     uv run codeviz open <path-or-git-url> [--path LEVEL] [--select PART]
         open a codebase in the Codeviz desktop app (via the codeviz:// URL scheme); if the app
         isn't installed, start/reuse a local server and open the browser instead.
@@ -123,6 +126,8 @@ def serve_remote(args) -> int:
 
 
 def main() -> None:
+    from .sources import repair_git_config_env
+    repair_git_config_env(os.environ)        # D-039: incomplete inherited git settings break every git call
     ap = argparse.ArgumentParser(prog="codeviz", description="Codebase visualizer")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
@@ -144,7 +149,11 @@ def main() -> None:
     op.add_argument("source", help="local path or git URL")
     op.add_argument("--path", default="", help="diagram level to show, e.g. 'scheduler'")
     op.add_argument("--select", default="", help="part id to select on that level")
+    sub.add_parser("mcp", help="MCP server (stdio) so other assistants can ask Codeviz about codebases (docs/INTEGRATION.md)")
     args = ap.parse_args()
+    if args.cmd == "mcp":
+        from .mcp_server import main as mcp_main
+        sys.exit(mcp_main())
     if args.cmd in (None, "serve"):
         args.remote = getattr(args, "remote", False)
         if getattr(args, "sport", None) is not None:

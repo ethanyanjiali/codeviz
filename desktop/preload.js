@@ -1,5 +1,5 @@
 // Marks the page as running inside the desktop app (CSS leaves room for the traffic lights and
-// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.backends` / `.onConnState` / `.retryConnection` / `.importList` / `.importCodebase` / `.update` to the page.
+// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.backends` / `.integration` / `.onConnState` / `.retryConnection` / `.importList` / `.importCodebase` / `.update` to the page.
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld("codevizDesktop", {
   // In a remote window: tunnel state changes ("reconnecting" / "connected").
   onConnState: (cb) => ipcRenderer.on("codeviz:conn-state", (_e, s) => cb(s)),
   retryConnection: (id) => ipcRenderer.invoke("codeviz:conn-retry", id),
+  // Settings → Integrations (D-038): agent gateway + how to start `codeviz mcp`.
+  integration: {
+    info: () => ipcRenderer.invoke("codeviz:integration-info"),
+    rotateToken: () => ipcRenderer.invoke("codeviz:integration-rotate"),
+  },
   // One window, several machines (D-035).
   backends: {
     list: () => ipcRenderer.invoke("codeviz:backends"),

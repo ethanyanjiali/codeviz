@@ -818,3 +818,153 @@ body.old-version .dive, body.old-version #pDive { display: none !important; }
 .ctx .icon-btn + .icon-btn { margin-left: 2px; }
 
 .ctx > span:first-child { flex: 1; min-width: 0; }
+
+
+/* ---------- Settings → Integrations, share switch (D-038) ---------- */
+.cn-share { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; color: var(--text-2); line-height: 1.45; margin: 4px 0 2px; }
+.cn-share input { margin-top: 3px; }
+section[data-sec="integrations"] .store-card + .store-card { margin-top: 10px; }
+section[data-sec="integrations"] .cmd.multi code { white-space: pre; overflow-x: auto; display: block; }
+
+
+/* ---------- walkthroughs (D-040) ---------- */
+.walk-pop { width: 420px; }
+.walk-form input { width: 100%; }
+.walk-form-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0 4px; }
+.walk-kinds { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--t2); }
+.walk-kinds button { border: 0; background: none; color: var(--text-2); font-size: 12px; padding: 4px 9px; border-radius: 7px; }
+.walk-kinds button.on { background: var(--t4); color: var(--text); }
+.walk-list { max-height: 320px; overflow: auto; margin-top: 6px; }
+.walk-list .pop-title { margin-top: 12px; }
+.wk-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border: 0; background: none; color: inherit; padding: 8px 10px; border-radius: 10px; }
+.wk-item:hover { background: var(--t2); }
+.wk-item small { margin-left: auto; color: var(--text-3); font-size: 11.5px; flex-shrink: 0; }
+.wk-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wk-kind { flex-shrink: 0; font-size: 10.5px; font-weight: 650; padding: 2px 7px; border-radius: 999px; color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 14%, transparent); --tone: var(--c1); }
+.wk-kind.k-feature { --tone: var(--c7); }
+.wk-kind.k-change { --tone: var(--c2); }
+
+body.walking #nodes .node.dim { opacity: .22; filter: saturate(.4); }
+body.walking #nodes .node.winvolved { opacity: 1; }
+body.walking #nodes .node.wactive { box-shadow: 0 0 0 2px var(--c), 0 0 28px color-mix(in srgb, var(--c) 55%, transparent); transform: translateY(-2px); }
+.wbadge { position: absolute; top: -10px; left: -10px; min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; display: grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: #fff; background: var(--c); box-shadow: 0 2px 8px var(--shadow); white-space: nowrap; }
+.wbadge.k-change::before { content: "✎ "; }
+body.walking #edges g path.edge { opacity: .18; }
+body.walking #edges g.wpath path.edge { opacity: 1; stroke-width: 2.4; }
+body.walking #edges g.wpath path.edge-flow { opacity: 1; animation: wflow .9s linear infinite; stroke-width: 3; }
+.wtemp { fill: none; stroke: var(--accent); stroke-width: 2.4; stroke-dasharray: 3 9; stroke-linecap: round; animation: wflow .9s linear infinite; }
+@keyframes wflow { to { stroke-dashoffset: -24; } }
+
+.walk-bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(980px, calc(100vw - 120px)); z-index: 14;
+  border-radius: 16px; padding: 10px 14px 12px; animation: pop .2s var(--ease); }
+body.walking #levelMeta { display: none !important; }
+.wb-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.wb-title { font-weight: 650; }
+.wb-cond { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px dashed var(--line-strong); color: var(--text-2); }
+.wb-spacer { flex: 1; }
+.wb-up { border: 0; background: var(--t2); color: var(--text-2); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+.wb-up:hover { color: var(--text); background: var(--t4); }
+.wb-main { display: flex; align-items: flex-start; gap: 12px; margin-top: 8px; }
+.wb-nav { display: flex; gap: 2px; flex-shrink: 0; }
+.wb-nav .icon-btn:first-child .ic { transform: rotate(90deg); }
+.wb-nav .icon-btn:last-child .ic { transform: rotate(-90deg); }
+.wb-nav #wbPlay { font-size: 11px; color: var(--text-2); }
+.wb-step { flex: 1; min-width: 0; }
+.wb-line { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.wb-n { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.wb-act { color: var(--text); }
+.wb-tag { font-size: 10.5px; font-weight: 650; padding: 1px 7px; border-radius: 999px; color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, transparent); --tone: var(--text-3); }
+.wb-tag.k-change { --tone: var(--c2); } .wb-tag.k-hook { --tone: var(--c7); } .wb-tag.k-example { --tone: var(--c3); }
+.wb-tag.d-added { --tone: var(--c6); } .wb-tag.d-changed { --tone: var(--c4); }
+.wb-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 5px; font-size: 12.5px; color: var(--text-2); }
+.wb-hand { color: var(--text-2); }
+.wb-note { color: var(--text-3); font-style: italic; }
+.wb-code { --c: var(--accent); }
+.wb-forks { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 7px; font-size: 12.5px; color: var(--text-3); }
+.wb-fork { border: 1px solid var(--line-strong); background: none; color: var(--text-2); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+.wb-fork.on { background: var(--t4); color: var(--text); border-color: transparent; }
+.wb-detail { margin-top: 8px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.wb-detail p { margin: 0 0 6px; }
+.wb-trail { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.wb-trail li { font-size: 12.5px; }
+.wb-acts { display: flex; gap: 6px; flex-shrink: 0; align-items: center; }
+.wb-acts .btn .ic { width: 13px; height: 13px; }
+.wb-risks { margin-top: 8px; font-size: 12.5px; color: var(--c2); }
+.wb-busy { padding: 6px 4px; display: flex; flex-direction: column; gap: 6px; }
+.wb-err { padding: 4px; }
+.wb-x { position: absolute; top: 8px; right: 8px; }
+
+.wk-sug-head { display: flex; align-items: center; justify-content: space-between; }
+.wk-more { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; color: var(--accent); font-size: 11.5px;
+  text-transform: none; letter-spacing: 0; font-weight: 550; padding: 2px 4px; border-radius: 6px; }
+.wk-more:hover { background: var(--t2); }
+.wk-more .ic { width: 12px; height: 12px; }
+.wb-busy-top { display: flex; align-items: center; gap: 10px; }
+.wb-elapsed { font: 12px var(--mono); color: var(--text-3); margin-left: auto; }
+.wb-hint { font-size: 11.5px; color: var(--text-3); }
+.node.wghost { opacity: .85; border-style: dashed; }
+.toast.actionable { pointer-events: auto; display: flex; align-items: center; gap: 10px; }
+
+
+/* ---------- walkthrough panel (D-040c): right side, full height ---------- */
+.walk-panel { position: fixed; top: 70px; right: 16px; bottom: 16px; width: 460px; border-radius: 20px; z-index: 15;
+  display: flex; flex-direction: column; overflow: auto; padding: 14px 18px 18px; animation: fadein .2s ease; }
+html.electron .walk-panel { top: 66px; }
+.wp-head { display: flex; align-items: center; gap: 8px; position: sticky; top: -14px; margin: -14px -18px 6px; padding: 12px 14px 8px 18px;
+  background: var(--glass-strong); backdrop-filter: blur(14px); z-index: 1; border-bottom: 1px solid var(--line); }
+.wp-label { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); }
+.wp-exit { font-size: 12px; }
+.wb-up { border: 0; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); border-radius: 999px;
+  padding: 5px 12px; font-size: 12.5px; font-weight: 550; max-width: 290px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-up:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.wp-title { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; }
+.wp-title h3 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.3; }
+.wp-title .wk-kind { margin-top: 2px; }
+.wp-ends { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin-top: 10px; font-size: 12.5px; color: var(--text-2); line-height: 1.45; }
+.wp-ends span { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; color: var(--text-3); padding-top: 2px; }
+.wp-assume { margin-top: 8px; font-size: 12.5px; color: var(--text-2); }
+.wp-assume summary { cursor: pointer; color: var(--text-3); font-size: 12px; }
+.wp-assume ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.wp-nav { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 12px 0 4px; font-size: 12.5px; color: var(--text-2); }
+.wp-nav .icon-btn:first-child .ic { transform: rotate(90deg); }
+.wp-nav .icon-btn:last-child .ic { transform: rotate(-90deg); }
+.wt-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.wt-step { padding: 8px 10px; border-radius: 12px; cursor: pointer; border: 1px solid transparent; }
+.wt-step:hover { background: var(--t1); }
+.wt-step.on { background: var(--t2); border-color: var(--line); cursor: default; }
+.wt-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.wt-n { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; background: var(--c); flex-shrink: 0; }
+.wt-step:not(.on) .wt-n { opacity: .75; }
+.wt-who { font-weight: 650; font-size: 13px; }
+.wt-act { font-size: 13px; color: var(--text-2); margin: 3px 0 0 27px; line-height: 1.4; }
+.wt-step.on .wt-act { color: var(--text); }
+.wt-body { margin: 8px 0 2px 27px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.wt-detail { margin: 0 0 6px; }
+.wt-hand { margin: 4px 0; } .wt-hand b { color: var(--text); font-weight: 600; }
+.wt-codes { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.wt-note { font-style: italic; color: var(--text-3); margin: 4px 0; }
+.wt-sec { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; color: var(--text-3); margin: 8px 0 4px; }
+.wt-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.wt-acts .btn .ic { width: 13px; height: 13px; }
+.wt-fork { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 4px 37px; font-size: 12px; color: var(--text-3); }
+.wb-risks ul { margin: 4px 0 0; padding-left: 18px; }
+.wb-risks { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--c2) 8%, transparent); }
+.wb-q { font-size: 13.5px; color: var(--text); margin-bottom: 6px; }
+.chat-about { display: flex; align-items: center; gap: 8px; margin: 0 14px 6px; padding: 6px 8px 6px 10px; border-radius: 10px; font-size: 12px;
+  color: var(--text-2); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.chat-about .ic { width: 13px; height: 13px; flex-shrink: 0; }
+.chat-about span { flex: 1; }
+body.walking #levelMeta { display: none !important; }
+.walk-panel { overflow: hidden; padding: 0; }
+.walk-panel .wp-head { position: static; margin: 0; top: auto; }
+.wp-top { padding: 4px 18px 6px; flex-shrink: 0; border-bottom: 1px solid var(--line); }
+.wp-top .wp-ends { max-height: 96px; overflow: auto; }
+.wp-scroll { flex: 1; min-height: 0; overflow: auto; padding: 6px 12px 16px; }
+.walk-panel .wb-busy { padding: 14px 18px; }
+
+
+/* ---------- walkthrough panel on the left (D-040d): coexists with the component panel / chat ---------- */
+.walk-panel { left: 16px; right: auto; }
+body.walking .zoom { left: calc(16px + 460px + 16px); }

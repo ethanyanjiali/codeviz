@@ -114,3 +114,27 @@ def test_job_carries_error_info():
     assert d["error"] == "Repository not found"
     assert d["error_info"] == {"kind": "not_found", "title": "Repository not found", "hint": "hint", "detail": "detail"}
     assert not any("Traceback" in line for line in d["log"])
+
+
+def test_incomplete_inherited_git_config_env_is_repaired(tmp_path, monkeypatch):
+    """D-039: GIT_CONFIG_KEY_0 without GIT_CONFIG_VALUE_0 (an empty value dropped on app launch)
+    used to make every clone fail with "missing config value GIT_CONFIG_VALUE_0"."""
+    import subprocess
+    from codeviz.sources import _clone, repair_git_config_env
+    src = tmp_path / "upstream"
+    src.mkdir()
+    (src / "a.py").write_text("x = 1\n")
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(src), *args], check=True, capture_output=True)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.https://example.com/.helper")      # value missing
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "http.https://example.com/.followRedirects")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "true")
+    monkeypatch.delenv("GIT_CONFIG_VALUE_0", raising=False)
+    broken = subprocess.run(["git", "ls-remote", str(src)], capture_output=True, text=True)
+    assert broken.returncode != 0 and "GIT_CONFIG_VALUE_0" in broken.stderr        # the reported failure
+    dest = _clone(f"file://{src}", tmp_path / "clones", lambda m: None, False)    # Codeviz repairs it
+    assert (dest / "a.py").exists()
+    env = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_KEY_2": "c.d"}
+    repair_git_config_env(env)
+    assert env == {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_KEY_2": "c.d", "GIT_CONFIG_VALUE_0": ""}

@@ -216,6 +216,69 @@ class Store:
     def delete_chat(self, repo_id: str, path: str) -> None:
         (self._dir(repo_id) / "chats" / f"{path_key(path)}.json").unlink(missing_ok=True)
 
+    # ---- walkthroughs (D-040): repos/<id>/walkthroughs/<wid>.json (+ history/<wid>/, suggest-<level>.json)
+    def _wt(self, repo_id: str, wid: str) -> Path:
+        if not re.fullmatch(r"[a-z0-9-]{1,60}", wid or ""):
+            raise ValueError("bad walkthrough id")
+        return self._dir(repo_id) / "walkthroughs" / f"{wid}.json"
+
+    def get_walkthrough(self, repo_id: str, wid: str) -> dict | None:
+        return self._read(self._wt(repo_id, wid))
+
+    def save_walkthrough(self, repo_id: str, wid: str, meta: dict, result: dict, refs: dict) -> dict:
+        cur = self._wt(repo_id, wid)
+        old = self._read(cur) if cur.exists() else None
+        if old:                                         # regenerating keeps the previous version
+            ts = int((old["meta"].get("created_at") or time.time()) * 1000)
+            hist = cur.parent / "history" / wid
+            self._write(hist / f"{ts}.json", old)
+            for f in sorted(hist.glob("*.json"))[:-LEVEL_HISTORY]:
+                f.unlink(missing_ok=True)
+        rec = {"meta": {**meta, "id": wid, "created_at": time.time()}, "result": result, "refs": refs}
+        self._write(cur, rec)
+        return rec
+
+    def list_walkthroughs(self, repo_id: str) -> list[dict]:
+        d = self._dir(repo_id) / "walkthroughs"
+        out = []
+        for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+            if f.name.startswith("suggest-"):
+                continue
+            try:
+                rec = self._read(f) or {}
+            except (OSError, ValueError):
+                continue
+            m, r = rec.get("meta") or {}, rec.get("result") or {}
+            out.append({"id": m.get("id", f.stem), "title": r.get("title", ""), "kind": r.get("kind", ""),
+                        "question": m.get("question", ""), "level_path": m.get("level_path", ""),
+                        "parent": m.get("parent"), "created_at": m.get("created_at"), "revision": m.get("revision"),
+                        "steps": len(r.get("steps", []))})
+        return sorted(out, key=lambda w: -(w["created_at"] or 0))
+
+    def walkthrough_versions(self, repo_id: str, wid: str) -> list[dict]:
+        hist = self._wt(repo_id, wid).parent / "history" / wid
+        out = []
+        for f in sorted(hist.glob("*.json"), reverse=True) if hist.is_dir() else []:
+            m = (self._read(f) or {}).get("meta") or {}
+            out.append({"version": f.stem, "created_at": m.get("created_at"), "revision": m.get("revision"), "model": m.get("model")})
+        return out
+
+    def get_walkthrough_version(self, repo_id: str, wid: str, version: str) -> dict | None:
+        if not re.fullmatch(r"\d{1,16}", version or ""):
+            return None
+        return self._read(self._wt(repo_id, wid).parent / "history" / wid / f"{version}.json")
+
+    def delete_walkthrough(self, repo_id: str, wid: str) -> None:
+        self._wt(repo_id, wid).unlink(missing_ok=True)
+
+    def get_suggestions(self, repo_id: str, path: str) -> dict | None:
+        return self._read(self._dir(repo_id) / "walkthroughs" / f"suggest-{path_key(path)}.json")
+
+    def save_suggestions(self, repo_id: str, path: str, meta: dict, items: list[dict]) -> dict:
+        rec = {"meta": {**meta, "created_at": time.time()}, "items": items}
+        self._write(self._dir(repo_id) / "walkthroughs" / f"suggest-{path_key(path)}.json", rec)
+        return rec
+
     # ---- past conversations (D-037): "New conversation" archives instead of deleting
     def _chat_archive(self, repo_id: str, path: str) -> Path:
         return self._dir(repo_id) / "chats" / "archive" / path_key(path)

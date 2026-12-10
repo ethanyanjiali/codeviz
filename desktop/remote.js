@@ -96,6 +96,8 @@ function validateConnection(c) {
     // D-035: read-only command groups (declared by a plugin on the box) the chat agent may use.
     command_groups: [...new Set((c.command_groups || []).map((x) => String(x).trim()).filter(Boolean))].slice(0, 20),
     python: String(c.python || "").trim(),
+    // D-038: let tools on this Mac (MCP clients, a knowledge app) query this box's codebases.
+    share_with_tools: !!c.share_with_tools,
   };
   for (const m of out.mcp_servers) if (!/^[A-Za-z0-9_][A-Za-z0-9 ._:@-]{0,99}$/.test(m)) throw new RemoteError("Not a valid MCP server name", m);
   for (const g of out.command_groups) if (!/^[a-z0-9][a-z0-9_-]{0,40}$/.test(g)) throw new RemoteError("Not a valid command group id", g);

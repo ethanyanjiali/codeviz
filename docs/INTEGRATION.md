@@ -88,6 +88,28 @@ folder on a connected dev box; the app connects first if needed.
 and `#settings=<codebases|model|plugins|appearance>`
 — useful when embedding or linking to the browser version.
 
+## 5. Assistants: MCP server and agent gateway (D-038)
+
+Other assistants can ask Codeviz about codebases: a knowledge app's chat planning a project, Codex,
+Claude Code, any MCP client. Summaries come from saved diagrams (instant); specific questions are
+answered by Codeviz's chat agent reading the code on the machine that has it (30–120 s). Their
+questions are not saved in Codeviz.
+
+- **MCP (no code):** `uv run --project <this folder> codeviz mcp` (stdio). Tools: `list_codebases`,
+  `codebase_overview`, `component_detail`, `ask_codebase` and `trace_walkthrough` (journey / feature tour / change plan; + `get_answer` for long ones),
+  `search_code`, `read_code`, `find_symbol`. The desktop app's **Settings → Integrations** shows the
+  exact Codex (`~/.codex/config.toml`, with `tool_timeout_sec = 300`), Claude Code and generic JSON
+  snippets for this installation. Apps whose chat runs on the Codex CLI pick it up from Codex's
+  config without changes.
+- **Agent gateway (native integrations):** while the desktop app runs, the discovery file also has
+  `agent_url` + `agent_token_file`; a loopback HTTP API under `/v1/...` that requires
+  `Authorization: Bearer <token>` and only exposes the knowledge API (no writes). See
+  [integrations/NATIVE-TOOL.md](integrations/NATIVE-TOOL.md).
+- **Machines:** this Mac's codebases always; a dev box's only while it is connected and its
+  connection has **Let tools on this Mac query this box** on (off by default). Answers about box
+  code come from the box's own AI; the returned text goes to the asking app.
+- Without the desktop app, `codeviz mcp` starts a headless local backend (this Mac's codebases).
+
 ## Versioning
 
 `api` in `/api/health` and `server.json` is the integration contract version (currently 1).

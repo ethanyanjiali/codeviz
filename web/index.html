@@ -43,6 +43,7 @@
   <div class="cluster glass">
     <span id="connPill" class="pill conn-pill hidden" title=""><i class="ic" data-ic="server"></i><span id="connName"></span></span>
     <button id="recentBtn" class="pill theme-btn" title="Recent conversations"><i class="ic" data-ic="history"></i></button>
+    <button id="walkBtn" class="pill theme-btn" title="Walkthroughs: how something flows through this codebase"><i class="ic" data-ic="route"></i></button>
     <button id="compareBtn" class="pill theme-btn" title="Compare codebases"><i class="ic" data-ic="compare"></i></button>
     <button id="askBtn" class="pill" title="Ask about the whole codebase"><i class="ic" data-ic="chat"></i><span>Ask</span></button>
     <div id="modeSeg" class="seg mode-seg" role="tablist" aria-label="View">
@@ -60,6 +61,18 @@
 <div id="connBanner" class="conn-banner glass hidden" role="status"></div>
 
 <!-- Repo popover -->
+<div id="walkPop" class="popover glass hidden walk-pop">
+  <div class="pop-title">Walkthroughs · <span id="walkWhere"></span></div>
+  <form id="walkForm" class="walk-form">
+    <input id="walkInput" placeholder="What happens to a request? · How is X integrated? · What would I touch to add Y?" autocomplete="off" spellcheck="false">
+    <div class="walk-form-row"><span class="note">A journey, a feature tour or a change plan — Codeviz works out which.</span>
+      <button class="btn primary sm">Trace</button></div>
+  </form>
+  <div id="walkList" class="walk-list"></div>
+</div>
+
+<aside id="walkBar" class="walk-panel glass hidden" role="region" aria-label="Walkthrough"></aside>
+
 <div id="comparePop" class="popover glass hidden compare-pop">
   <div class="pop-title">Compare codebases</div>
   <div id="cmpPick" class="cmp-pick"></div>
@@ -125,6 +138,7 @@
       <a data-sec="model">Model</a>
       <a data-sec="plugins">Plugins</a>
       <a data-sec="connections" id="navConnections" class="hidden">Connections</a>
+      <a data-sec="integrations" id="navIntegrations" class="hidden">Integrations</a>
       <a data-sec="storage">Storage</a>
       <a data-sec="appearance">Appearance</a>
       <a data-sec="updates">Updates<span id="updNavDot" class="upd-dot hidden"></span></a>
@@ -221,6 +235,10 @@
           <details class="cn-adv"><summary>Advanced</summary>
             <label class="field"><span>Python on the box (3.13+; default: first python3.14/3.13/python3 on PATH)</span>
               <input id="cnPython" placeholder="/usr/bin/python3.14" spellcheck="false"></label></details>
+          <label class="cn-share"><input type="checkbox" id="cnShare"> <span><b>Let tools on this Mac query this box</b>
+            — assistants using Codeviz's integration (Settings → Integrations) can read overviews and ask questions about
+            this box's codebases while it's connected. Answers come from the box's own AI; their text goes to the asking
+            app.</span></label>
           <div class="store-actions"><button class="btn primary sm" id="cnSave">Save</button>
             <button type="button" class="btn sm ghost hidden" id="cnCancel">Cancel</button></div>
           <div id="cnErr"></div>
@@ -228,6 +246,26 @@
         <p class="note">Host keys are always verified — if Codeviz says the host key isn't known, run <code>ssh devbox</code>
           once in Terminal. The first connect copies Codeviz (with its Python packages) to <code>~/.codeviz</code> on the box;
           the box needs no package index. See docs/REMOTE.md.</p>
+      </section>
+
+      <section data-sec="integrations" class="hidden">
+        <h2>Integrations</h2>
+        <p class="lead-note">Let other assistants ask Codeviz about your codebases — a knowledge app's chat planning a
+          new project, Codex, Claude Code, any MCP client. They get overviews from your saved diagrams instantly, and
+          specific questions are answered by reading the code on the machine that has it. Their questions aren't saved
+          in Codeviz.</p>
+        <div class="store-card"><div class="cmd-label">Status</div><div id="igStatus" class="note"></div>
+          <div class="store-actions"><button id="igRotate" class="btn sm ghost" title="Apps using the old token must re-read the token file">New access token</button></div></div>
+        <div class="store-card"><div class="cmd-label">Codex (also used by apps whose chat runs on Codex) — add to <code>~/.codex/config.toml</code></div>
+          <div class="cmd multi"><code id="igCodex"></code><button class="copy" data-copy-from="igCodex" title="Copy"></button></div></div>
+        <div class="store-card"><div class="cmd-label">Claude Code — run once in Terminal</div>
+          <div class="cmd multi"><code id="igClaude"></code><button class="copy" data-copy-from="igClaude" title="Copy"></button></div></div>
+        <div class="store-card"><div class="cmd-label">Any other MCP client</div>
+          <div class="cmd multi"><code id="igJson"></code><button class="copy" data-copy-from="igJson" title="Copy"></button></div></div>
+        <div class="store-card agent-guide"><div><div class="cmd-label">Build a native integration</div>
+          <p class="note">For an app that wants its own tool instead of MCP: instructions for an agent, covering discovery,
+            the access token and every endpoint.</p></div>
+          <div class="store-actions"><button id="igBrief" class="btn sm">Copy instructions for an agent</button></div></div>
       </section>
 
       <section data-sec="storage" class="hidden">
@@ -309,6 +347,7 @@
   <div id="vChat" class="pview chat hidden">
     <div class="ctx"><span id="ctxText"></span><button id="chatPast" class="icon-btn sm" title="Past conversations"><i class="ic" data-ic="history"></i></button><button id="chatReset" class="icon-btn sm" title="New conversation (the current one is kept under Past conversations)"><i class="ic" data-ic="reset"></i></button></div>
     <div id="msgs" class="msgs"></div>
+    <div id="chatAbout" class="chat-about hidden"></div>
     <form id="chatForm" class="composer">
       <textarea id="chatInput" rows="1" placeholder="Ask anything about this part…"></textarea>
       <button id="chatSend" class="send" title="Send"><i class="ic" data-ic="send"></i></button>

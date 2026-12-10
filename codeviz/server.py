@@ -10,6 +10,7 @@ Run: `uv run codeviz` (see codeviz/__main__.py) or `uv run uvicorn codeviz.serve
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import time
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
+from . import kb, walkthrough
 from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
 from .indexer import INDEXER_VERSION, analyze_repo, code_highlights, level_coverage, modules_in_scope
 from .indexer.fs import Budget, vcs_revision
@@ -65,6 +67,39 @@ class CompareChatIn(BaseModel):
     message: str
     row: str | None = None         # the matrix row the user has selected
     capabilities: dict = {}
+
+
+class KbAskIn(BaseModel):
+    question: str
+    component: str = ""            # a part path ("scheduler", "scheduler/batch"); "" = whole codebase
+    provider: "ProviderIn | None" = None   # default: the first provider that works on this machine
+
+
+class WalkParent(BaseModel):
+    wid: str
+    step: str
+
+
+class WalkIn(BaseModel):
+    provider: "ProviderIn"
+    path: str = ""                 # diagram level the walkthrough is drawn on ("" = top level)
+    question: str
+    kind: str | None = None        # journey | feature | change; None = let the AI decide
+    parent: WalkParent | None = None   # diving into a step of another walkthrough
+    force: bool = False
+
+
+class SuggestIn(BaseModel):
+    provider: "ProviderIn"
+    path: str = ""
+    force: bool = False
+    exclude: list[str] = []        # titles already shown ("Other ideas")
+
+
+class KbWalkIn(BaseModel):
+    question: str
+    kind: str | None = None
+    provider: "ProviderIn | None" = None
 
 
 class RestoreIn(BaseModel):
@@ -131,6 +166,7 @@ class ChatIn(BaseModel):
     view: str = ""                 # repo-wide chat: the diagram level the user is looking at
     capabilities: dict = {}        # chat agent: {"web", "mcp", "shell"} (D-026)
     message: str
+    about: dict | None = None      # D-040c: {"wid", "step"} — the walkthrough step this question is about
 
 
 def _ant_signed_in() -> bool:
@@ -747,6 +783,308 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             return store.save_comparison_chat(cid, msgs, provider_meta(cfg))
         return jobs.submit("chat", "Comparison", work).to_dict()
 
+    # ---- walkthroughs (D-040)
+    def walk_level(rid: str, path: str, cfg: ProviderConfig | None, emit) -> tuple[Level, list[Part]]:
+        """The diagram level a walkthrough is drawn on (generated first if it doesn't exist yet)."""
+        chain = resolve_chain(rid, path) if path else []
+        rec = store.get_level(rid, path)
+        if rec is None:
+            if cfg is None:
+                raise UserError("That level has no diagram yet", "Open it in Codeviz first.", kind="level")
+            emit(f"Mapping {chain[-1].name + chr(39) + 's' if chain else 'the'} diagram first (1/2)…")
+            parent = load_level(store.get_level(rid, path.rpartition("/")[0])["result"]) if chain else None
+            rec = build_level(rid, path, chain, parent, cfg, emit)
+        return load_level(rec["result"]), chain
+
+    def layout_provider(cfg: ProviderConfig):
+        """The second (mechanical) walkthrough pass at low reasoning effort where supported."""
+        if cfg.kind in ("claude_code", "codex_cli", "anthropic"):
+            return provider_factory(dataclasses.replace(cfg, effort="low"))
+        return None
+
+    def parent_context(rid: str, parent: "WalkParent", sub_part_name: str) -> str:
+        """For a walkthrough of one step's insides: where it enters and leaves."""
+        prec = store.get_walkthrough(rid, parent.wid)
+        if not prec:
+            raise UserError("The parent walkthrough is gone", "", kind="walkthrough")
+        steps = prec["result"]["steps"]
+        idx = next((i for i, x in enumerate(steps) if x["id"] == parent.step), None)
+        if idx is None:
+            raise UserError("That step isn't in the parent walkthrough", "", kind="walkthrough")
+        lvl = store.get_level(rid, prec["meta"].get("level_path", ""))
+        names = {p["id"]: p["name"] for p in (lvl["result"]["parts"] if lvl else [])}
+        st = steps[idx]
+        prev, nxt = (steps[idx - 1] if idx else None), (steps[idx + 1] if idx + 1 < len(steps) else None)
+        return (f"This walkthrough zooms into step {idx + 1} of “{prec['result']['title']}” on the level above: "
+                f"{st['action']} — {st['detail']}\n"
+                + (f"It enters {sub_part_name} from {names.get(prev['part'], prev['part'])} with: {prev['handoff'] or 'its output'}.\n" if prev else
+                   f"It starts here: {prec['result']['trigger']}\n")
+                + (f"It ends by handing “{st['handoff'] or 'the result'}” to {names.get(nxt['part'], nxt['part'])}.\n" if nxt else
+                   f"It ends with: {prec['result']['outcome']}\n")
+                + (("Already known from the level above (start from here; read only what you need to go deeper):\n"
+                    + "\n".join(f"- {h['text']}" + (f" ({h['code']})" if h.get("code") else "") for h in st.get("trail", [])) + "\n")
+                   if st.get("trail") else "")
+                + f"Trace only what happens inside {sub_part_name}, using its sub-components.")
+
+    @app.get("/api/repos/{rid}/walkthroughs")
+    def list_walkthroughs(rid: str, path: str = ""):
+        need_repo(rid)
+        sug = store.get_suggestions(rid, path)
+        lvl = store.get_level(rid, path)
+        fresh = bool(sug and lvl and sug["meta"].get("level_at") == lvl["meta"].get("created_at"))
+        return {"saved": [w for w in store.list_walkthroughs(rid) if w["level_path"] == path.strip("/")],
+                "all": store.list_walkthroughs(rid), "suggestions": sug["items"] if fresh else None}
+
+    @app.post("/api/repos/{rid}/walkthroughs/suggest")
+    def suggest_walkthroughs(rid: str, body: SuggestIn):
+        need_repo(rid)
+        path = body.path.strip("/")
+        lvl = store.get_level(rid, path)
+        if not lvl:
+            raise UserError("Map this level first", "", kind="level")
+        sug = store.get_suggestions(rid, path)
+        if sug and not body.force and sug["meta"].get("level_at") == lvl["meta"].get("created_at"):
+            return {"status": "done", "result": sug, "cached": True}
+        cfg = provider_cfg(body.provider)
+
+        def work(emit):
+            level, chain = walk_level(rid, path, None, emit)
+            out = walkthrough.suggest(provider_factory(cfg), store.index(rid), level, chain, emit, exclude=body.exclude)
+            return store.save_suggestions(rid, path, {"level_at": lvl["meta"].get("created_at")},
+                                          [x.model_dump() for x in out.items])
+        return jobs.submit("suggest", "Suggesting walkthroughs", work).to_dict()
+
+    @app.post("/api/repos/{rid}/walkthroughs")
+    def make_walkthrough(rid: str, body: WalkIn):
+        need_repo(rid)
+        if not body.question.strip():
+            raise UserError("Describe the walkthrough", "e.g. “What happens to a chat request?”", kind="question")
+        if body.kind and body.kind not in ("journey", "feature", "change"):
+            raise HTTPException(400, "kind must be journey, feature or change")
+        path = body.path.strip("/")
+        parent = body.parent.model_dump() if body.parent else None
+        wid = walkthrough.walkthrough_id(path, body.question, parent)
+        if not body.force and (rec := store.get_walkthrough(rid, wid)):
+            return {"status": "done", "result": rec, "cached": True}
+        if (jid := running.get(("walk", rid, wid))) and (j := jobs.get(jid)) and j.status in ("queued", "running"):
+            return j.to_dict()
+        cfg = provider_cfg(body.provider)
+
+        def work(emit):
+            level, chain = walk_level(rid, path, cfg, emit)
+            ctx = parent_context(rid, body.parent, chain[-1].name if chain else "") if body.parent else ""
+            provider = provider_factory(cfg)
+            index = store.index(rid)
+            wt, refs = walkthrough.generate(provider, index, level, chain, body.question, body.kind, emit, ctx,
+                                            layout_provider=layout_provider(cfg))
+            lvl = store.get_level(rid, path)
+            meta = {**provider_meta(cfg), "model": getattr(provider, "last_model", None) or cfg.model,
+                    "question": body.question.strip(), "level_path": path, "parent": parent,
+                    "revision": index.get("revision"), "level_at": lvl["meta"].get("created_at") if lvl else None}
+            return store.save_walkthrough(rid, wid, meta, wt.model_dump(), refs)
+        job = jobs.submit("walkthrough", body.question.strip()[:60], work)
+        running[("walk", rid, wid)] = job.id
+        return job.to_dict()
+
+    def walk_step_context(rid: str, wid: str, step_id: str) -> tuple[str, str]:
+        """(label, text) describing one walkthrough step for the chat agent (D-040c)."""
+        try:
+            rec = store.get_walkthrough(rid, wid)
+        except ValueError:
+            rec = None
+        if not rec:
+            raise UserError("That walkthrough is gone", "", kind="walkthrough")
+        r = rec["result"]
+        paths = [r["steps"]] + [r["steps"][: next((i for i, s in enumerate(r["steps"]) if s["id"] == b["at"]), 0) + 1] + b["steps"]
+                                for b in r.get("branches", [])]
+        for steps in paths:
+            idx = next((i for i, s in enumerate(steps) if s["id"] == step_id), None)
+            if idx is not None:
+                break
+        else:
+            raise UserError("That step isn't in the walkthrough", "", kind="walkthrough")
+        lvl = store.get_level(rid, rec["meta"].get("level_path", ""))
+        names = {p["id"]: p["name"] for p in (lvl["result"]["parts"] if lvl else [])}
+        refs = rec.get("refs") or {}
+        where = lambda s: s.get("outside") and f"{s['outside']} (outside this codebase)" or names.get(s["part"], s["part"])  # noqa: E731
+        loc = lambda c: f"{c} ({refs[c]['path']}:{refs[c]['line']})" if c in refs else c  # noqa: E731
+        st = steps[idx]
+        lines = [f"The user is asking about step {idx + 1} of the walkthrough “{r['title']}” ({r['kind']}): "
+                 f"{r['trigger']} → {r['outcome']}.",
+                 f"Step {idx + 1} — {where(st)}: {st['action']}", st["detail"]]
+        if st.get("handoff"):
+            lines.append(f"Hands off: {st['handoff']}")
+        if st.get("code"):
+            lines.append("Code: " + "; ".join(loc(c) for c in st["code"]))
+        if st.get("trail"):
+            lines.append("Call trail:\n" + "\n".join(f"- {h['text']}" + (f" — {loc(h['code'])}" if h.get("code") else "") for h in st["trail"]))
+        if st.get("note"):
+            lines.append(f"Note: {st['note']}")
+        if idx:
+            lines.append(f"Previous step: {where(steps[idx - 1])} — {steps[idx - 1]['action']}")
+        if idx + 1 < len(steps):
+            lines.append(f"Next step: {where(steps[idx + 1])} — {steps[idx + 1]['action']}")
+        if r.get("conditions"):
+            lines.append("Assumes: " + "; ".join(r["conditions"]))
+        return f"step {idx + 1} of “{r['title']}”", "\n".join(lines)
+
+    def need_walk(rid: str, wid: str) -> None:
+        need_repo(rid)
+        try:
+            ok = store.get_walkthrough(rid, wid) is not None
+        except ValueError:
+            ok = False
+        if not ok:
+            raise HTTPException(404, "Unknown walkthrough")
+
+    @app.get("/api/repos/{rid}/walkthroughs/{wid}")
+    def get_walkthrough(rid: str, wid: str, version: str = ""):
+        need_walk(rid, wid)
+        rec = store.get_walkthrough_version(rid, wid, version) if version else store.get_walkthrough(rid, wid)
+        if not rec:
+            raise HTTPException(404, "no such version")
+        return {**rec, **({"version": version} if version else {})}
+
+    @app.get("/api/repos/{rid}/walkthroughs/{wid}/versions")
+    def walkthrough_versions(rid: str, wid: str):
+        need_walk(rid, wid)
+        return store.walkthrough_versions(rid, wid)
+
+    @app.delete("/api/repos/{rid}/walkthroughs/{wid}")
+    def delete_walkthrough(rid: str, wid: str):
+        need_walk(rid, wid)
+        store.delete_walkthrough(rid, wid)
+        return {"ok": True}
+
+    # ---- knowledge API for other assistants (D-038): /api/kb/v1/...
+    def default_provider_cfg() -> ProviderConfig:
+        """The first provider (in preset order, approved ones only on a dev box) that can run here."""
+        for p in presets():
+            cfg = ProviderConfig(kind=p["kind"], model=p.get("model") or "default", base_url=p.get("base_url"),
+                                 api_key_env=p.get("api_key_env"), effort=p.get("effort") or None, plugin=p.get("plugin"))
+            if provider_available(cfg) is None:
+                return cfg
+        raise UserError("No AI provider available here",
+                        "Answering questions about the code needs an AI provider on the machine that has the code. "
+                        "Set one up in Codeviz (Settings → Model, or approve one for the dev box in Settings → Connections).",
+                        kind="provider")
+
+    def kb_chain(rid: str, component: str) -> list[dict]:
+        path = component.strip("/")
+        if not path:
+            return []
+        try:
+            return [p.model_dump() for p in resolve_chain(rid, path)]
+        except HTTPException as e:
+            raise UserError("Unknown component", f"'{path}' isn't a component of this codebase's diagram. "
+                            "Use the ids from codebase_overview (e.g. 'scheduler' or 'scheduler/batch').",
+                            kind="component") from e
+
+    @app.get("/api/kb/v1/codebases")
+    def kb_codebases():
+        out = []
+        for m in store.list_repos():
+            try:
+                out.append(kb.card(store, m["id"]))
+            except (OSError, ValueError, KeyError):
+                continue
+        return {"machine": "remote" if remote else "local", "codebases": out}
+
+    @app.get("/api/kb/v1/codebases/{rid}/overview")
+    def kb_overview(rid: str):
+        need_repo(rid)
+        return kb.overview(store, rid)
+
+    @app.get("/api/kb/v1/codebases/{rid}/component")
+    def kb_component(rid: str, path: str):
+        need_repo(rid)
+        chain = kb_chain(rid, path)
+        if not chain:
+            raise UserError("Give a component path", "e.g. 'scheduler'", kind="component")
+        return kb.component(store, rid, path.strip("/"), chain)
+
+    @app.post("/api/kb/v1/codebases/{rid}/ask")
+    def kb_ask(rid: str, body: KbAskIn):
+        """A specific question about the implementation: the chat agent reads the code and answers
+        with file:line citations. Not saved in Codeviz (the asking assistant keeps the answer)."""
+        need_repo(rid)
+        if not body.question.strip():
+            raise UserError("Ask a question", "", kind="question")
+        chain_parts = kb_chain(rid, body.component)
+        cfg = provider_cfg(body.provider) if body.provider else default_provider_cfg()
+        top = store.get_level(rid, "")
+
+        def work(emit):
+            provider = provider_factory(cfg)
+            chain = [Part.model_validate(p) for p in chain_parts]
+            reply = chat_turn(provider, store.index(rid), chain,
+                              [{"role": "user", "content": body.question.strip() + kb.ASK_NOTE}], emit,
+                              overview=load_level(top["result"]) if top else None, capabilities={})
+            index = store.index(rid)
+            return {"codebase": rid, "name": index["repo_name"], "component": body.component.strip("/"),
+                    "question": body.question.strip(), "answer": reply,
+                    "model": getattr(provider, "last_model", None) or cfg.model, "provider": cfg.kind,
+                    "revision": (index.get("revision") or {}).get("id"), "markdown": reply}
+        return jobs.submit("kb-ask", "Question from another assistant", work).to_dict()
+
+    @app.post("/api/kb/v1/codebases/{rid}/walkthrough")
+    def kb_walkthrough(rid: str, body: KbWalkIn):
+        """A walkthrough for another assistant (D-040): journey / feature tour / change plan as text.
+        Not saved, like ask."""
+        need_repo(rid)
+        if not body.question.strip():
+            raise UserError("Describe the walkthrough", "", kind="question")
+        if not store.get_level(rid, ""):
+            raise UserError("This codebase has no diagram yet", "Open it in Codeviz once so it gets mapped.", kind="level")
+        cfg = provider_cfg(body.provider) if body.provider else default_provider_cfg()
+
+        def work(emit):
+            level, chain = walk_level(rid, "", None, emit)
+            index = store.index(rid)
+            wt, _ = walkthrough.generate(provider_factory(cfg), index, level, chain, body.question, body.kind, emit)
+            names = {p.id: p.name for p in level.parts}
+            data = wt.model_dump()
+            return {"codebase": rid, "name": index["repo_name"], "walkthrough": data,
+                    "revision": (index.get("revision") or {}).get("id"), "markdown": walkthrough.markdown(data, names)}
+        return jobs.submit("kb-walkthrough", "Walkthrough for another assistant", work).to_dict()
+
+    @app.get("/api/kb/v1/codebases/{rid}/walkthroughs")
+    def kb_walkthroughs(rid: str, id: str = ""):
+        """Saved walkthroughs (list), or one as text (`id`)."""
+        need_repo(rid)
+        if not id:
+            items = [w for w in store.list_walkthroughs(rid) if not w["parent"]]
+            md = "\n".join(f"- `{w['id']}` — {w['title']} ({w['kind']}, {w['steps']} steps)" for w in items) or "_None saved yet._"
+            return {"walkthroughs": items, "markdown": md}
+        need_walk(rid, id)
+        rec = store.get_walkthrough(rid, id)
+        lvl = store.get_level(rid, rec["meta"].get("level_path", ""))
+        names = {p["id"]: p["name"] for p in (lvl["result"]["parts"] if lvl else [])}
+        return {**rec, "markdown": walkthrough.markdown(rec["result"], names)}
+
+    @app.get("/api/kb/v1/codebases/{rid}/search")
+    def kb_search(rid: str, q: str):
+        need_repo(rid)
+        res = search(store.index(rid), q)
+        hits = res["hits"][:60]
+        md = "\n".join(f"- `{h['path']}:{h['line']}` {h['text']}" for h in hits) or "_No matches._"
+        return {**res, "hits": hits, "markdown": f"Search for `{q}`:\n{md}" + ("\n_(more results not shown)_" if res.get("truncated") else "")}
+
+    @app.get("/api/kb/v1/codebases/{rid}/file")
+    def kb_file(rid: str, path: str, start: int = 1, end: int | None = None):
+        need_repo(rid)
+        try:
+            return kb.read_lines(read_file(store.index(rid), path), start, end)
+        except BrowseError as e:
+            raise HTTPException(404, str(e)) from e
+
+    @app.get("/api/kb/v1/codebases/{rid}/symbols")
+    def kb_symbols(rid: str, name: str):
+        need_repo(rid)
+        defs = definitions(store.index(rid), name)[:20]
+        md = "\n".join(f"- {d['kind']} `{d['name']}` at `{d['path']}:{d['line']}`" for d in defs) or "_Not found in the index._"
+        return {"definitions": defs, "markdown": md}
+
     @app.get("/api/repos/{rid}/chats")
     def list_chats(rid: str):
         """Recent conversations (for the Recent chats menu): each with the names along its path
@@ -824,12 +1162,16 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         user_msg = {"role": "user", "content": body.message.strip()}
         if not chain and body.view:
             user_msg["view"] = body.view              # shown in the UI as "asked while viewing …"
+        if body.about:                                # a walkthrough step: its full content goes along
+            label, ctx = walk_step_context(rid, str(body.about.get("wid", "")), str(body.about.get("step", "")))
+            user_msg["about"], user_msg["context"] = label, ctx
         history = [*store.get_chat(rid, body.path)["messages"], user_msg]
 
         def work(emit):
             provider = provider_factory(cfg)
             reply = chat_turn(provider, store.index(rid), chain,
-                              [{"role": m["role"], "content": m["content"]} for m in history], emit,
+                              [{"role": m["role"], "content": (f"<context>\n{m['context']}\n</context>\n\n" if m.get("context") else "")
+                                + m["content"]} for m in history], emit,
                               overview=overview, view_chain=view_chain, view_level=view_level,
                               capabilities=agent_caps)
             model = getattr(provider, "last_model", None) or cfg.model

@@ -99,6 +99,12 @@ pill); diagram versions (Regenerate keeps History) and Refresh code (freshness +
 v0.9.2 published 2026-12-09: D-037 — `INDEXER_VERSION` (bump on indexing-rule changes!),
 auto/explicit Re-index, coverage vs the current index, past conversations (archive/restore),
 chats re-attached after regenerate, answers stamped with revision.
+After 0.9.2 (unreleased): D-038 — knowledge API (`codeviz/kb.py`, `/api/kb/v1`), `codeviz mcp`, desktop
+agent gateway (`/v1`, token file, per-connection `share_with_tools`), Settings → Integrations,
+docs/integrations/NATIVE-TOOL.md. Verified with the real Claude Code CLI as MCP client.
+Also unreleased (for 0.10.0): D-039 (repair inherited GIT_CONFIG_*), D-040 Walkthroughs (`codeviz/walkthrough.py`,
+Walkthroughs button + step bar; journey / feature tour / change plan; dive into step; MCP `trace_walkthrough`),
+D-041 (Codex `--search` before `exec`), URL-scheme registration only for installed apps.
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

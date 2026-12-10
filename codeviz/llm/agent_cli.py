@@ -230,12 +230,12 @@ class CodexProvider(AgentCLIProvider):
     def command(self, prompt, system, schema, workdir, cwd, c=None):
         allow = mcp_allowlist(c)
         c = caps(c)
-        argv = [self.binary, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+        # `--search` is a top-level Codex option: it must come before `exec` (D-041; newer CLIs reject
+        # `codex exec --search`, older ones accept it in both places).
+        argv = [self.binary, *(["--search"] if c["web"] else []), "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                 "-s", "danger-full-access" if c["shell"] else "read-only", "-C", cwd, *self._model_flag("-m")]
         for d in getattr(self, "_extra_dirs", []):       # compared codebases (D-034)
             argv += ["--add-dir", d]
-        if c["web"]:
-            argv.append("--search")
         if not c["mcp"]:
             argv += ["-c", "mcp_servers={}"]      # don't start the user's MCP servers
         elif allow is not None:
