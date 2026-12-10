@@ -59,14 +59,19 @@ def _analyze(repo_path: str, include_tests: bool = False,
     if not languages or "python" in languages:
         for root in python_lang.package_roots(repo, include_tests):
             for d in sorted(root.iterdir()):
+                # When the codebase folder is itself a package, its root is the folder above:
+                # take only the codebase, never its siblings outside the folder (D-036).
+                if not (d == repo or repo in d.parents):
+                    continue
                 if d.is_dir() and (d / "__init__.py").exists():
                     py_candidates[(root, d.name)] = python_lang.approx_loc(d, include_tests)
     if include:
         chosen = {k for k in py_candidates
                   if k[1] in include or path_included(str((k[0] / k[1]).relative_to(repo)))}
     else:
-        biggest = max(py_candidates.values(), default=0)
-        chosen = {k for k, loc in py_candidates.items() if loc >= 0.15 * biggest}
+        # Every package inside the codebase (D-036). The old "at least 15% of the biggest package"
+        # rule silently dropped real sibling packages (small shared layers, helper ops).
+        chosen = set(py_candidates)
     for root, pkg in sorted(chosen):
         for f in walk(root / pkg, include_tests):
             if f.suffix != ".py" or (not include_tests and is_test_file(f.name)):
@@ -79,6 +84,33 @@ def _analyze(repo_path: str, include_tests: bool = False,
             if parts[-1] == "__init__":
                 parts = parts[:-1]
             name = ".".join(parts)
+            mi, imps = python_lang.parse(f, repo, name, text)
+            modules[name] = mi
+            py_raw[name] = imps
+
+    # ---- Python files outside any package (D-036): Buck/Bazel-style trees without __init__.py,
+    # namespace packages, loose modules. Named by their path from the codebase root.
+    if not languages or "python" in languages:
+        covered = [root / pkg for root, pkg in chosen]
+        for f in walk(repo, include_tests):
+            if f.suffix != ".py" or (not include_tests and is_test_file(f.name)):
+                continue
+            if any(c == f.parent or c in f.parents for c in covered):
+                continue
+            rel = str(f.relative_to(repo))
+            if not path_included(rel):
+                continue
+            parts = list(f.relative_to(repo).with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            if not parts or not all(p.isidentifier() for p in parts):
+                continue
+            name = ".".join(parts)
+            if name in modules:
+                continue
+            text = read_text(f)
+            if text is None:
+                continue
             mi, imps = python_lang.parse(f, repo, name, text)
             modules[name] = mi
             py_raw[name] = imps

@@ -663,6 +663,12 @@ async function selectRepo(id, path = "", sel = null, backend = null) {
   if (state.mbackend !== b) await useMachine(b);   // Model / Chat agent settings follow the machine
   state.repo = await api(`/api/repos/${id}`);
   state.repo.backend = b;
+  state.fresh = null;
+  api(`/api/repos/${id}/freshness`).then((f) => {     // has the code moved on since it was read? (D-036)
+    if (state.repo?.id !== id) return;
+    state.fresh = f;
+    if (state.level) renderMeta(state.level.meta);
+  }).catch(() => {});
   localStorage.setItem("codeviz.repo", b === "local" ? id : `${b}/${id}`);
   $("#repoName").innerHTML = esc(state.repo.repo_name) + (b !== "local" ? ` <span class="host-badge">${esc(bLabel(b))}</span>` : "");
   renderHostBanner();
@@ -697,15 +703,17 @@ function renderCrumbs() {
   $$("#crumbs a:not(.cur)").forEach((a) => a.onclick = () => goUp(a.dataset.path));
 }
 
-async function openLevel(path, { sel = null, force = false } = {}) {
+async function openLevel(path, { sel = null, force = false, version = null } = {}) {
   state.path = path;
   state.sel = null;
+  state.levelVersion = version || null;            // viewing an older version (D-036), read-only
+  document.body.classList.toggle("old-version", !!version);
   renderCrumbs();
   writeHash();
   let rec = null;
   if (!force) {
-    try { rec = await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(path)}`); }
-    catch (e) { if (e.status !== 404) return showBusyError(e.message, path); }
+    try { rec = await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(path)}${version ? `&version=${encodeURIComponent(version)}` : ""}`); }
+    catch (e) { if (e.status !== 404 || version) return showBusyError(e.message, path); }
   }
   if (!rec && state.conn?.browse_only) {
     // D-030: no approved AI provider on this connection — nothing can be mapped; browse code instead.
@@ -902,16 +910,78 @@ function highlight(id) {
 }
 
 /* ------------------------------------------------------------ level provenance */
+// The diagram's info pill (D-036): who made it and when, how much of the code it covers, whether
+// the code has moved on since — with Regenerate, History (older versions) and Refresh code.
 function renderMeta(meta) {
   const el = $("#levelMeta");
   if (!meta?.model) { el.classList.add("hidden"); return; }
-  // D-030: say when the code has moved on since this level was made.
   const now = state.repo?.revision?.id, then = meta.revision?.id;
   const moved = now && then && now !== then;
-  el.textContent = `Mapped by ${meta.model} · ${ago(meta.created_at)}${moved ? ` · at ${then.slice(0, 8)}, code is now at ${now.slice(0, 8)}` : ""}`;
-  el.classList.toggle("stale", !!moved);
-  el.title = new Date(meta.created_at * 1000).toLocaleString() + (then ? `\nRevision ${then}` : "");
+  const cov = meta.coverage, low = cov && cov.covered < 0.9 && cov.missing?.length;
+  const old = state.levelVersion;
+  const pct = (x) => `${Math.round(x * 100)}%`;
+  const warn = [];
+  if (moved) warn.push(`made at ${then.slice(0, 8)}; the code is now at ${now.slice(0, 8)}`);
+  if (low) warn.push(`leaves out ${cov.missing.slice(0, 3).map((x) => `${x.key.split(/[./]/).pop()} (${pct(x.share)})`).join(", ")}`);
+  const fresh = state.fresh?.changed && !moved;
+  el.innerHTML = `${old ? `<span class="lm-old">Older version</span>` : ""}
+    <span class="lm-text">Mapped by ${esc(meta.model)} · ${esc(ago(meta.created_at))}${cov ? ` · covers ${pct(cov.covered)} of the code` : ""}</span>
+    ${warn.length ? `<span class="lm-warn">${esc(warn.join(" · "))}</span>` : ""}
+    ${fresh ? `<span class="lm-warn">the code changed since it was indexed</span><button class="lm-btn" id="lmRefresh">Refresh code</button>` : ""}
+    ${old ? `<button class="lm-btn primary" id="lmCurrent">Back to current</button>`
+      : `<button class="lm-btn${moved || low ? " primary" : ""}" id="lmRegen" title="Map this level again from the current code; this version is kept in History">Regenerate</button>`}
+    <button class="lm-btn" id="lmHistory" title="Earlier versions of this diagram">History</button>`;
+  el.classList.toggle("stale", !!(moved || low || fresh));
+  el.title = new Date(meta.created_at * 1000).toLocaleString() + (then ? `\nRevision ${then}` : "")
+    + (cov ? `\nCovers ${pct(cov.covered)} of the code in this scope` : "");
   el.classList.remove("hidden");
+  $("#lmRegen")?.addEventListener("click", regenerateLevel);
+  $("#lmCurrent")?.addEventListener("click", () => openLevel(state.path, { sel: state.sel }));
+  $("#lmRefresh")?.addEventListener("click", refreshCode);
+  $("#lmHistory").onclick = (e) => { e.stopPropagation(); toggleHistory(); };
+}
+
+function regenerateLevel() {
+  const name = state.trail.length ? state.trail[state.trail.length - 1].name : state.repo.repo_name;
+  if (!confirm(`Map ${name} again from the current code with ${$("#modelName").textContent}?\n\n`
+    + "This version stays available under History. Deeper levels keep their current diagrams until you regenerate them.")) return;
+  openLevel(state.path, { force: true });
+}
+
+async function refreshCode() {
+  const btn = $("#lmRefresh");
+  if (btn) { btn.disabled = true; btn.textContent = "Refreshing…"; }
+  try {
+    const res = await waitJob(await api(`/api/repos/${state.repo.id}/refresh`, { method: "POST" }), (log) => {
+      if (btn && log.length) btn.textContent = log[log.length - 1].slice(0, 60);
+    });
+    state.repo = { ...(await api(`/api/repos/${state.repo.id}`)), backend: state.backend };
+    state.fresh = await api(`/api/repos/${state.repo.id}/freshness`).catch(() => null);
+    toast(res.changed ? `Re-read the code: ${res.files_after.toLocaleString()} files. Regenerate the diagrams you want updated.` : "The code hasn't changed since it was last read.");
+    renderMeta(state.level?.meta);
+  } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = "Refresh code"; } }
+}
+
+async function toggleHistory() {
+  let pop = $("#historyPop");
+  if (pop && !pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
+  if (!pop) { pop = document.createElement("div"); pop.id = "historyPop"; pop.className = "popover glass history-pop hidden"; document.body.appendChild(pop); pop.onclick = (e) => e.stopPropagation(); }
+  closePopovers();
+  const r = $("#levelMeta").getBoundingClientRect();
+  pop.style.left = `${Math.max(16, r.left)}px`; pop.style.top = "auto"; pop.style.bottom = `${innerHeight - r.top + 8}px`;
+  pop.innerHTML = `<div class="pop-title">Versions of this diagram</div><div class="muted pad">Loading…</div>`;
+  pop.classList.remove("hidden");
+  let versions = [];
+  try { versions = await api(`/api/repos/${state.repo.id}/level/versions?path=${encodeURIComponent(state.path)}`); } catch { /* none */ }
+  const cur = state.levelVersion ? null : state.level?.meta;
+  const row = (v, current) => `<button class="hv${(current ? !state.levelVersion : state.levelVersion === v.version) ? " on" : ""}" data-v="${current ? "" : esc(v.version)}">
+      <span class="hv-top"><b>${current ? "Current" : esc(new Date(v.created_at * 1000).toLocaleString())}</b>${v.revision?.id ? `<code>${esc(v.revision.id.slice(0, 8))}</code>` : ""}</span>
+      <span class="hv-sub">${esc(v.model || "")}${v.coverage ? ` · covers ${Math.round(v.coverage.covered * 100)}%` : ""}${current ? ` · ${esc(ago(v.created_at))}` : ""}</span></button>`;
+  const latest = cur || (await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(state.path)}`).catch(() => null))?.meta;
+  pop.innerHTML = `<div class="pop-title">Versions of this diagram</div>`
+    + (latest ? row(latest, true) : "") + (versions.length ? versions.map((v) => row(v, false)).join("")
+      : `<p class="note">Older versions appear here after you regenerate. Each keeps the code revision it was made from.</p>`);
+  $$(".hv", pop).forEach((b) => b.onclick = () => { pop.classList.add("hidden"); openLevel(state.path, { version: b.dataset.v || null }); });
 }
 function ago(ts) {
   const s = Date.now() / 1000 - ts;

@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 ICLOUD_WAIT_S = 30
+LEVEL_HISTORY = 10              # earlier versions kept per diagram level (D-036)
 
 
 def _placeholder(path: Path) -> Path:
@@ -135,9 +136,36 @@ class Store:
         return self._read(self._dir(repo_id) / "levels" / f"{path_key(path)}.json")
 
     def save_level(self, repo_id: str, path: str, meta: dict, level: dict) -> dict:
+        """Regenerating keeps the previous version in levels/history/<key>/ (D-036; last 10)."""
+        cur = self._dir(repo_id) / "levels" / f"{path_key(path)}.json"
+        old = self._read(cur) if cur.exists() else None
+        if old:
+            hist = self._dir(repo_id) / "levels" / "history" / path_key(path)
+            ts = int((old["meta"].get("created_at") or time.time()) * 1000)
+            self._write(hist / f"{ts}.json", old)
+            for f in sorted(hist.glob("*.json"))[:-LEVEL_HISTORY]:
+                f.unlink(missing_ok=True)
         rec = {"meta": {**meta, "path": path.strip("/"), "created_at": time.time()}, "result": level}
-        self._write(self._dir(repo_id) / "levels" / f"{path_key(path)}.json", rec)
+        self._write(cur, rec)
         return rec
+
+    def level_versions(self, repo_id: str, path: str) -> list[dict]:
+        """Earlier versions of a level, newest first: {version, created_at, revision, model, coverage}."""
+        hist = self._dir(repo_id) / "levels" / "history" / path_key(path)
+        out = []
+        for f in sorted(hist.glob("*.json"), reverse=True) if hist.is_dir() else []:
+            try:
+                meta = (self._read(f) or {}).get("meta") or {}
+            except (OSError, ValueError):
+                continue
+            out.append({"version": f.stem, "created_at": meta.get("created_at"), "revision": meta.get("revision"),
+                        "model": meta.get("model"), "coverage": meta.get("coverage")})
+        return out
+
+    def get_level_version(self, repo_id: str, path: str, version: str) -> dict | None:
+        if not re.fullmatch(r"\d{1,16}", version or ""):
+            return None
+        return self._read(self._dir(repo_id) / "levels" / "history" / path_key(path) / f"{version}.json")
 
     # ---- code guides (D-029): AI-picked "start reading here" lists for older levels / the repo
     def get_guide(self, repo_id: str, path: str) -> dict | None:

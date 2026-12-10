@@ -6,6 +6,53 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-036 · 2026-12-09 · Read the whole codebase, say when a diagram doesn't, and regenerate as code evolves
+**Decision:**
+- **Indexer fixes** (one diagram left out a folder holding about half the code):
+  - **Codebase folder that is itself a package:** the package-root search climbed to the folder
+    above and picked up sibling packages **outside** the codebase (or crashed on them). Only the
+    codebase folder is used now.
+  - **Small sibling packages:** the "keep packages with ≥15% of the biggest one" rule silently
+    dropped real ones (shared layers, small ops). Every package inside the codebase is kept.
+  - **Python files outside any package** (Buck/Bazel-style trees without `__init__.py`, namespace
+    packages, loose modules) were never indexed: a tree with no `__init__.py` gave **zero** files.
+    They are now indexed, named by their path from the codebase root, and imports written from a
+    monorepo's root (`big.mono.team.proj.comm.x`) resolve by matching the longest suffix.
+  - SGLang re-indexes unchanged (5,867 files, ~16 s).
+- **Coverage guard:**
+  - **Prompt:** the level prompt lists the scope's code by area with measured sizes
+    (`code_areas`: top-level groups, splitting any area above 40% but never into single files),
+    and requires every area with ≥3% of the code to be covered by some part.
+  - **Check after generating:** `level_coverage` measures what the parts' packages cover. If an
+    area of ≥5% is missing, or under 85% is covered, the model is asked **once** to revise; the
+    revision is kept only if it covers more.
+  - **Shown to the user:** each level's meta records `coverage` (`{covered, missing}`), and the
+    diagram's info pill shows "covers N% of the code" plus "leaves out moe (52%)". Levels made
+    before this get their coverage computed when loaded (not saved).
+  - Verified live: on a Buck-style test tree, Claude covered 100% on the first draft (`moe` became its
+    own part); the existing SGLang top level measures 96%.
+- **Code evolves:**
+  - **Regenerate (each diagram level):** regenerating keeps the previous version under
+    `levels/history/<key>/` (last 10), each with the code revision, model and coverage it was made
+    with. **History** opens any of them read-only ("Older version · Back to current"; diving is
+    off while viewing one).
+  - **Refresh code (per codebase):** `GET /api/repos/{rid}/freshness` compares the indexed revision
+    with the VCS's current one (git / Sapling / Mercurial, or a copy's recorded revision). When the
+    code has changed, the pill offers **Refresh code** (`POST /api/repos/{rid}/refresh`: pull first
+    for codebases cloned from a git URL on this Mac, then re-index). Diagrams made from an older
+    revision then say so and highlight Regenerate.
+  - Deeper levels keep their diagrams until regenerated, and chats are kept (parts that disappear
+    are already marked).
+
+**Why:** the user found a diagram that ignored a folder holding about half the code, and asked for
+a way to redo diagrams against newer code while keeping the old ones with their old commit.
+**Implications:**
+- New routes: `GET /api/repos/{rid}/level?version=`, `GET /api/repos/{rid}/level/versions`,
+  `GET /api/repos/{rid}/freshness`, `POST /api/repos/{rid}/refresh`.
+- Store: `save_level` archives the previous version; `level_versions`, `get_level_version`.
+- Indexes change for repos with stray Python files (more files; re-index to pick them up).
+  Existing data loads unchanged.
+
 ## D-035 · 2026-12-09 · One window for every machine; managing connections; read-only command groups
 **Decision:** the desktop app shows codebases from this Mac and every connected dev box in **one
 window**, with one codebase list grouped by machine. Each codebase stays on its own machine.

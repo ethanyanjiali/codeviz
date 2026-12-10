@@ -82,6 +82,10 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `GET /api/repos/{id}/code?path=` | Code tab data for a part, or the whole repo with `path=""`: `start` (AI-picked places with reasons; `start_source` diagram/guide), `groups` (parts one level down with taglines + key items), plus entry points, central files, symbols (D-029) |
 | `GET /api/health` | Open (no token): `{ok, app, api, mode, protocol {name, version}, features, boot_id}` |
 | `GET /api/connection` | `{mode: "local"}` or `{mode: "remote", host, roots, providers, caps, mcp_servers, browse_only}` (D-030, D-033) |
+| `GET /api/repos/{rid}/level?path=&version=` | a level (or an earlier version of it); `meta.coverage = {covered, missing}` (D-036) |
+| `GET /api/repos/{rid}/level/versions?path=` | earlier versions, newest first: `{version, created_at, revision, model, coverage}` |
+| `GET /api/repos/{rid}/freshness` | `{indexed, current, changed, can_pull}`: has the code moved on since it was indexed |
+| `POST /api/repos/{rid}/refresh` | job: pull (git-URL codebases on this Mac) + re-index → `{before, after, changed, files_before, files_after}` |
 | `GET /api/repos/{rid}/snapshot` | top-level diagram + code structure (paths, imports, class/function names and lines, hashes; no file contents) for a comparison built on another machine (D-035) |
 | `GET /api/comparisons` | saved comparisons, newest first: `{id, repos, names, mode, headline, chat_count, chat_updated_at, last_user}` (D-034) |
 | `POST /api/comparisons` | `{repos: [2-3 ids, base first], provider, refresh?}` → job → comparison (cached unless `refresh`). Cross-machine (D-035): also `members: [{backend, repo, host, snapshot}]` + `order: ["local:<id>", "<backend>:<id>"]`; needs an AI agent available here |

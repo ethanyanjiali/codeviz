@@ -136,6 +136,17 @@ def approx_loc(d: Path, include_tests: bool) -> int:
     return sum(f.stat().st_size // 40 for f in walk(d, include_tests) if f.suffix == ".py")
 
 
+def _suffix_match(parts: list[str], known: set[str]) -> str | None:
+    """`a.b.moe.core` -> `moe.core` when the codebase sits inside a bigger tree and imports use
+    paths from that tree's root (monorepos with Buck/Bazel, D-036). Needs at least 2 components."""
+    for start in range(1, len(parts) - 1):
+        for end in range(len(parts), start + 1, -1):
+            cand = ".".join(parts[start:end])
+            if cand in known:
+                return cand
+    return None
+
+
 def resolve(modules: dict[str, ModuleInfo], py_raw: dict[str, list[str]]) -> None:
     known = {n for n, m in modules.items() if m.lang == "python"}
     top_level = {n.split(".")[0] for n in known}
@@ -146,6 +157,11 @@ def resolve(modules: dict[str, ModuleInfo], py_raw: dict[str, list[str]]) -> Non
                 continue
             parts = imp.split(".")
             if parts[0] not in top_level:
+                hit = _suffix_match(parts, known) if len(parts) > 2 else None
+                if hit:
+                    if hit != name:
+                        resolved.add(hit)
+                    continue
                 ext.add(parts[0])
                 ext_paths.add(imp)
                 continue

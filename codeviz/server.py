@@ -25,8 +25,8 @@ from pydantic import BaseModel
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
 from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
-from .indexer import analyze_repo, code_highlights, modules_in_scope
-from .indexer.fs import Budget
+from .indexer import analyze_repo, code_highlights, level_coverage, modules_in_scope
+from .indexer.fs import Budget, vcs_revision
 from .jobs import JobManager
 from .llm import PRESETS, Provider, ProviderConfig, make_provider
 from .llm.providers import caps, mcp_allowlist
@@ -360,12 +360,60 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
     # ---- diagram levels
     @app.get("/api/repos/{rid}/level")
-    def get_level(rid: str, path: str = ""):
+    def get_level(rid: str, path: str = "", version: str = ""):
         need_repo(rid)
-        rec = store.get_level(rid, path)
+        rec = store.get_level_version(rid, path, version) if version else store.get_level(rid, path)
         if not rec:
-            raise HTTPException(404, "level not generated yet")
-        return rec
+            raise HTTPException(404, "level not generated yet" if not version else "no such version")
+        if "coverage" not in rec["meta"]:
+            # Levels made before D-036: measure their coverage now (not saved; cheap).
+            try:
+                index = store.index(rid)
+                chain = resolve_chain(rid, path) if path else []
+                scope = modules_in_scope(index, chain[-1].packages) if chain else None
+                parts = [p.get("packages") or [] for p in rec["result"].get("parts", [])]
+                rec = {**rec, "meta": {**rec["meta"], "coverage": level_coverage(index, parts, scope)}}
+            except (HTTPException, KeyError, ValueError):
+                pass
+        return {**rec, **({"version": version} if version else {})}
+
+    @app.get("/api/repos/{rid}/level/versions")
+    def level_versions(rid: str, path: str = ""):
+        """Earlier versions of a diagram level, kept when it is regenerated (D-036)."""
+        need_repo(rid)
+        return store.level_versions(rid, path)
+
+    @app.get("/api/repos/{rid}/freshness")
+    def freshness(rid: str):
+        """Has the code moved on since it was indexed? (cheap: asks the VCS for the current revision)"""
+        need_repo(rid)
+        index = store.index(rid)
+        now = vcs_revision(Path(index["repo"])) if Path(index["repo"]).is_dir() else None
+        then = index.get("revision")
+        return {"indexed": then, "current": now, "indexed_at": store.meta(rid).get("indexed_at"),
+                "changed": bool(now and then and now.get("id") != then.get("id")),
+                "can_pull": bool(not remote and is_git_url(store.meta(rid).get("source") or ""))}
+
+    @app.post("/api/repos/{rid}/refresh")
+    def refresh_repo(rid: str):
+        """Re-read the code (D-036): pull first for codebases cloned from a git URL (this Mac only),
+        then re-index. Diagrams are kept; the UI offers to regenerate the ones made from older code."""
+        need_repo(rid)
+        meta = store.meta(rid)
+
+        def work(emit):
+            before = store.index(rid)
+            src = meta.get("source") or ""
+            if not remote and is_git_url(src):
+                emit(f"Updating {before['repo_name']} from {src}…")
+                resolve_source(src, clone_dir, emit, update=True)
+            emit(f"Re-indexing {before['repo_name']}…")
+            after = reindex(rid, emit)
+            b, a = (before.get("revision") or {}).get("id"), (after.get("revision") or {}).get("id")
+            emit(f"Indexed {after['stats']['modules']:,} files.")
+            return {"repo_id": rid, "before": b, "after": a, "changed": b != a or before["stats"] != after["stats"],
+                    "files_before": before["stats"]["modules"], "files_after": after["stats"]["modules"]}
+        return jobs.submit("refresh", "Refreshing code", work).to_dict()
 
     def build_level(rid: str, path: str, chain: list[Part], parent: Level | None, cfg: ProviderConfig, emit) -> dict:
         """Generate, verify and save one diagram level (used by the level endpoint and comparisons)."""
@@ -381,6 +429,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         index = store.index(rid)
         result, meta["code_refs"] = code_refs(
             index, level.model_dump(), lambda p: modules_in_scope(index, p.get("packages") or []))
+        scope = modules_in_scope(index, chain[-1].packages) if chain else None
+        meta["coverage"] = level_coverage(index, [p.packages for p in level.parts], scope)   # D-036
         return store.save_level(rid, path, meta, result)
 
     @app.post("/api/repos/{rid}/level")

@@ -19,7 +19,7 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from ..indexer import modules_in_scope, outline_for_llm
+from ..indexer import modules_in_scope, outline_for_llm, areas_text, level_coverage
 from ..llm import Provider
 from .repo_tools import SHELL_SPEC, TOOL_SPECS, RepoTools
 from .schemas import CodeGuide, Level, Part
@@ -71,8 +71,11 @@ Rules:
 - kind: service (runs as its own process/server), subsystem, library, data (state, caches,
   storage), interface (API/protocol surface), external (outside this scope, only if essential).
 - packages: group keys copied exactly from the outline's module names or their prefixes
-  (e.g. "sglang.srt.managers" or "rust/sglang-server"). Together they should cover the scope's
-  important code without overlapping. They are used to zoom into the part, so they must match.
+  (e.g. "sglang.srt.managers" or "rust/sglang-server"). They are used to zoom into the part, so
+  they must match. Together they must cover EVERY area listed under "Code by area" with 3% or
+  more of the code, without overlapping: a big area can be its own part, small related areas can
+  share one. Never drop a large area just because few other modules import it (end-user features
+  often sit on top of shared layers).
 - links: directed edges between part ids for the significant interactions only. label: at most
   5 words saying WHAT flows ("tokenized requests"). mechanism: how.
 - can_dive: true if the part has enough internal structure to deserve its own diagram.
@@ -117,7 +120,24 @@ def generate_level(provider: Provider, index: dict, chain: list[Part], emit: Emi
                 f"Produce the sub-parts of {part.name} only. Their packages must lie within the scope "
                 f"outline below (use deeper prefixes or individual modules).\n\n"
                 f"{project_docs(repo, 4_000)}\n\n<outline>\n{outline}\n</outline>")
+    scope_set = modules_in_scope(index, chain[-1].packages) if chain else None
+    user += "\n\n" + areas_text(index, scope_set)
     level = provider.structured(LEVEL_SYSTEM, user, Level, emit)
+    # Coverage guard (D-036): if big areas were left out, ask once for a revision.
+    cov = level_coverage(index, [p.packages for p in level.parts], scope_set)
+    gap = [a for a in cov["missing"] if a["share"] >= 0.05] or (cov["missing"] if cov["covered"] < 0.85 else [])
+    if gap:
+        names = ", ".join(f"{a['key']} ({a['share']:.0%} of the code)" for a in gap)
+        emit(f"The first draft left out {names}; asking for a revision…")
+        fix = (user + "\n\n## Your previous answer\n" + level.model_dump_json()
+               + f"\n\nIt leaves out these areas: {names}. Produce the full level again so that every "
+               "area with 3% or more of the code is covered (add parts, or add packages to existing parts).")
+        try:
+            revised = provider.structured(LEVEL_SYSTEM, fix, Level, emit)
+            if level_coverage(index, [p.packages for p in revised.parts], scope_set)["covered"] > cov["covered"]:
+                level = revised
+        except Exception as e:  # keep the first draft; its coverage is reported to the user
+            emit(f"Revision failed ({e}); keeping the first draft.")
     return _postprocess(level, index, chain[-1] if chain else None, parent)
 
 
