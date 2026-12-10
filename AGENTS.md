@@ -106,7 +106,9 @@ Also in 0.10.0: D-039 (repair inherited GIT_CONFIG_*), D-040 Walkthroughs (`code
 Walkthroughs button + step bar; journey / feature tour / change plan; dive into step; MCP `trace_walkthrough`),
 D-041 (Codex `--search` before `exec`), URL-scheme registration only for installed apps,
 D-040c/d walkthrough panel (full height, LEFT side so chat coexists; step context sent to chat via `about`).
-Next releases: patch bumps (0.10.1…).
+v0.10.1 published 2026-12-10: first signed + notarized release (D-042). Next releases: patch bumps (0.10.2…).
+Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
+keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 
@@ -144,7 +146,8 @@ repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 - Plugins: "Download agent guide" / "Copy prompt for an agent". Appearance buttons fixed.
 - Release build bundles the backend (`cd desktop && npm run release`), verified standalone from a
   scratch folder (bundled backend + venv in user data). Published as a GitHub Release.
-- Releasing: bump `desktop/package.json` version, `npm run release`, then
+- Releasing: bump `desktop/package.json` version, `npm run release` (signs + notarizes, D-042; needs the
+  Developer ID cert and the `codeviz` notarytool profile in the keychain), then
   `gh release create v<version> desktop/dist/Codeviz-<version>-mac-arm64.zip`.
 - 30 offline tests pass.
 
