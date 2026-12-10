@@ -75,7 +75,7 @@ docs/PLAN-0.8.md).** Backend on the box over SSH (token, roots, approved provide
 without a package index, reconnect), Settings → Connections, chat answers link to code. Verified
 end-to-end with a stand-in ssh on this Mac; **not yet on a real Linux box** — next step is the test
 ladder in PLAN-0.8 (synthetic repo → small project → large repo). Phase 2/3 deferred.
-After 0.8.0 (unreleased): Recent conversations menu (D-031); first-real-dev-box fixes (D-032:
+v0.8.1 published 2026-12-09 (release also attaches the plugin agent guide as a file): Recent conversations menu (D-031); first-real-dev-box fixes (D-032:
 shared SSH sign-in with Terminal passcode/second-factor flow, `-O forward` tunnel, kinds of SSH
 errors, `trap HUP` instead of nohup, package-index env from the login shell, FastAPI floor 0.165.2,
 search hardening); MCP server allowlist (D-033, plugin protocol 1.2). Real-SSH test rig: a
