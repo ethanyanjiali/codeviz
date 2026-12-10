@@ -39,6 +39,7 @@ const ICON_PATHS = {
   data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   interface: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -125,7 +126,7 @@ async function renderConnections() {
       <div class="cn-top"><i class="ic" data-ic="server"></i><b>${esc(c.name || c.host)}</b>
         <span class="cl-meta">${esc(c.host)}</span>${c.open ? `<span class="badge">open</span>` : ""}</div>
       <div class="cn-meta">${c.roots.map((r) => `<code>${esc(r)}</code>`).join(" ")}
-        · ${c.providers.length ? esc(c.providers.join(", ")) : "browse only"}${c.caps.length ? ` · chat: ${esc(c.caps.join(", "))}` : ""}</div>
+        · ${c.providers.length ? esc(c.providers.join(", ")) : "browse only"}${c.caps.length ? ` · chat: ${esc(c.caps.join(", "))}` : ""}${c.caps.includes("mcp") && c.mcp_servers?.length ? ` (${esc(c.mcp_servers.join(", "))})` : ""}</div>
       <div class="cn-status muted">${esc(cnProgress[c.id] || "")}</div>
       <div class="store-actions"><button class="btn primary sm" data-act="open"${cnBusy[c.id] ? " disabled" : ""}>${c.open ? "Show window" : cnBusy[c.id] ? "Connecting…" : "Connect"}</button>
         <button class="btn sm" data-act="edit">Edit</button><button class="btn sm ghost" data-act="remove">Remove</button></div>
@@ -171,6 +172,7 @@ function fillConnForm(c) {
     `<label><input type="checkbox" data-prov="${id}"${c?.providers.includes(id) ? " checked" : ""}> ${esc(label)}</label>`).join("");
   $("#cnProvExtra").value = (c?.providers || []).filter((p) => !known.includes(p)).join(", ");
   $$("#cnForm [data-ccap]").forEach((b) => { b.checked = !!c?.caps.includes(b.dataset.ccap); });
+  $("#cnMcp").value = (c?.mcp_servers || []).join(", ");
   $("#cnFormTitle").textContent = c ? `Edit ${c.name || c.host}` : "Add a dev box";
   $("#cnSave").textContent = c ? "Save changes" : "Save";
   $("#cnCancel").classList.toggle("hidden", !c);
@@ -192,7 +194,8 @@ function wireConnections() {
       ...$("#cnProvExtra").value.split(",").map((s) => s.trim()).filter(Boolean)];
     const conn = { id: $("#cnId").value || undefined, host: $("#cnHost").value, name: $("#cnName").value,
       roots: $("#cnRoots").value.split("\n"), providers, python: $("#cnPython").value,
-      caps: $$("#cnForm [data-ccap]").filter((b) => b.checked).map((b) => b.dataset.ccap) };
+      caps: $$("#cnForm [data-ccap]").filter((b) => b.checked).map((b) => b.dataset.ccap),
+      mcp_servers: $("#cnMcp").value.split(",").map((s) => s.trim()).filter(Boolean) };
     try { await window.codevizDesktop.connections.save(conn); fillConnForm(null); renderConnections(); }
     catch (err) { renderError($("#cnErr"), connErr(err)); }
   };
@@ -208,7 +211,15 @@ function wireConnState() {
       setTimeout(() => bar.classList.add("hidden"), 9000);
       return;
     }
-    bar.textContent = `Reconnecting to ${state.conn?.host || "the dev box"}…${s.error ? ` (${s.error})` : ""}`;
+    const host = state.conn?.host || "the dev box";
+    if (s.state === "signed-out") {
+      // Reconnect stopped at a sign-in problem (passcode not entered, key rejected, host key).
+      bar.innerHTML = `${esc(s.error || "Signed out")} — ${esc(host)}. <button class="btn sm" id="connRetry">Sign in again</button>`;
+      bar.title = s.hint || "";
+      $("#connRetry").onclick = () => { bar.textContent = `Reconnecting to ${host}…`; window.codevizDesktop?.retryConnection?.(); };
+    } else {
+      bar.textContent = `Reconnecting to ${host}…${s.note ? ` ${s.note}` : s.error ? ` (${s.error})` : ""}`;
+    }
     bar.classList.remove("hidden");
   });
 }
@@ -273,7 +284,60 @@ const currentPreset = () => state.presets.find((x) => x.id === state.provider?.p
 function supportedCaps() { return new Set(currentPreset()?.capabilities || []); }
 function chatCaps() {          // what we send: enabled AND supported by the current provider
   const c = agentCaps(), s = supportedCaps();
-  return Object.fromEntries(Object.entries(c).map(([k, v]) => [k, !!v && s.has(k)]));
+  const out = Object.fromEntries(["web", "mcp", "shell"].map((k) => [k, !!c[k] && s.has(k)]));
+  if (out.mcp && Array.isArray(c.mcp_servers)) out.mcp_servers = c.mcp_servers;   // D-032; absent = all
+  return out;
+}
+
+/* MCP server pick (D-032): see what the MCP switch turns on and limit it to named servers.
+   Stored with the capabilities: mcp_servers null/absent = all of the CLI's servers. */
+let mcpInfo = null;
+async function loadMcpServers(refresh = false) {
+  const box = $("#mcpPick");
+  const c = agentCaps(), s = supportedCaps();
+  box.classList.toggle("hidden", !(s.has("mcp") && c.mcp));
+  if (!(s.has("mcp") && c.mcp) || !state.provider) return;
+  // Listing can start every server (slow): only while Settings → Model is open.
+  if ($("#settings").classList.contains("hidden") || $('.settings-body section[data-sec="model"]').classList.contains("hidden")) return;
+  $("#mcpMode").value = Array.isArray(c.mcp_servers) ? "some" : "all";
+  $("#mcpList").innerHTML = `<span class="muted">Asking ${esc(currentPreset()?.label?.split(" (")[0] || "the provider")} for its MCP servers…</span>`;
+  $("#mcpNote").textContent = "";
+  try { mcpInfo = await api("/api/mcp-servers", { method: "POST", body: { provider: providerBody(), refresh } }); }
+  catch (e) { mcpInfo = null; $("#mcpList").innerHTML = `<span class="muted">Couldn't list MCP servers: ${esc(e.message)}</span>`; return; }
+  renderMcpServers();
+}
+function renderMcpServers() {
+  const c = agentCaps(), i = mcpInfo || { servers: [] };
+  const some = Array.isArray(c.mcp_servers);
+  const picked = new Set(some ? c.mcp_servers : []);
+  const names = [...new Set([...i.servers.map((x) => x.name), ...picked])];
+  $("#mcpList").innerHTML = names.length ? names.map((n) => {
+    const srv = i.servers.find((x) => x.name === n);
+    const blocked = i.ceiling && !i.ceiling.includes(n);
+    const on = some ? picked.has(n) : !blocked;
+    return `<label class="mcp-srv${blocked ? " off" : ""}"><input type="checkbox" data-mcp="${esc(n)}"${on ? " checked" : ""}${some && !blocked ? "" : " disabled"}>
+      <span>${esc(n)}</span><small>${esc(blocked ? "not allowed on this connection" : srv ? srv.status : "not listed by the CLI")}</small></label>`;
+  }).join("") : `<span class="muted">${i.listed ? "The CLI reports no MCP servers." : "This provider can't list its MCP servers."}</span>`;
+  const notes = [];
+  if (some && !i.can_limit) notes.push("This provider can't limit MCP to named servers, so MCP stays off for it while you pick servers.");
+  if (i.ceiling) notes.push(`This connection allows only: ${i.ceiling.join(", ")}.`);
+  if (!some) notes.push("Every server listed above is available to the chat agent, including ones that can change things. Pick servers to limit it.");
+  $("#mcpNote").textContent = notes.join(" ");
+  $$("#mcpList input[data-mcp]").forEach((b) => b.onchange = () => {
+    const cc = agentCaps();
+    cc.mcp_servers = $$("#mcpList input[data-mcp]:checked").map((x) => x.dataset.mcp);
+    localStorage.setItem("codeviz.agentCaps", JSON.stringify(cc));
+  });
+}
+function wireMcpPick() {
+  $("#mcpMode").onchange = () => {
+    const c = agentCaps();
+    // "some" starts with nothing picked: the user opts servers in one by one.
+    c.mcp_servers = $("#mcpMode").value === "all" ? null : [];
+    localStorage.setItem("codeviz.agentCaps", JSON.stringify(c));
+    renderMcpServers();
+  };
+  $("#mcpRefresh").onclick = () => loadMcpServers(true);
 }
 function syncCaps() {
   const c = agentCaps(), s = supportedCaps();
@@ -286,6 +350,7 @@ function syncCaps() {
   const missing = ["web", "mcp", "shell"].filter((k) => !s.has(k));
   const who = currentPreset()?.label?.split(" (")[0] || "This provider";
   $("#capNote").textContent = missing.length ? `${who} doesn't support: ${missing.map((k) => CAP_NAMES[k]).join(", ")}.` : "";
+  loadMcpServers();
 }
 const SHELL_WARNING = "Let the chat agent run any shell command?\n\nWeb pages, internal docs and the repository's own " +
   "files can contain instructions aimed at AI agents. With Shell (plus Web or MCP) on, a malicious page or repo " +
@@ -300,7 +365,9 @@ function wireCaps() {
     }
     c[i.dataset.cap] = i.checked;
     localStorage.setItem("codeviz.agentCaps", JSON.stringify(c));
+    if (i.dataset.cap === "mcp") loadMcpServers();
   });
+  wireMcpPick();
 }
 
 /* ------------------------------------------------------------ repos */
@@ -1418,6 +1485,12 @@ async function codeClick(e) {
 
 function wireCode() {
   $$("#modeSeg button").forEach((b) => b.onclick = () => (b.dataset.mode === "code" ? openCode({}) : closeCode()));
+  $("#recentBtn").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("#recentPop"), open = pop.classList.contains("hidden");
+    closePopovers();
+    if (open) { pop.classList.remove("hidden"); placeUnder(pop, $("#recentBtn")); renderRecent(); }
+  };
   $("#askBtn").onclick = (e) => { e.stopPropagation(); if (state.mode === "code") closeCode(); openRepoPanel("chat"); };
   $("#cvClose").onclick = closeCode;
   $("#cvTree").addEventListener("click", (e) => {
@@ -1759,6 +1832,56 @@ function togglePopover(id) {
   closePopovers();
   if (open) el.classList.remove("hidden");
 }
+/* Recent conversations: every chat in this codebase, newest first; a click goes back to it (level,
+   selected part, Chat tab; or the whole-codebase chat at the level it was last asked from). */
+function placeUnder(pop, btn) {
+  const r = btn.getBoundingClientRect();
+  pop.style.left = `${Math.max(16, Math.min(innerWidth - pop.offsetWidth - 16, r.right - pop.offsetWidth))}px`;
+}
+
+async function renderRecent() {
+  const box = $("#recentList");
+  if (!state.repo) { box.innerHTML = `<div class="muted pad">Open a codebase first.</div>`; return; }
+  box.innerHTML = `<div class="muted pad">Loading…</div>`;
+  let chats;
+  try { chats = await api(`/api/repos/${state.repo.id}/chats`); }
+  catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
+  if (!chats.length) {
+    box.innerHTML = `<div class="muted pad">No conversations yet. Select a part and open <b>Chat</b>, or use <b>Ask</b>.</div>`;
+    return;
+  }
+  const here = state.repoPanel ? "" : (state.sel ? partPath(state.sel) : null);
+  box.innerHTML = chats.map((c, i) => {
+    const title = c.names.length ? c.names.join(" › ") : "Whole codebase";
+    const sub = !c.names.length && c.view_names.length ? `asked while viewing ${c.view_names.join(" › ")}` : "";
+    return `<button class="recent-item${c.path === here ? " on" : ""}" data-i="${i}">
+      <span class="ri-top"><i class="ic" data-ic="${c.names.length ? "chat" : "server"}"></i>
+        <span class="ri-title">${esc(title)}</span><span class="cl-meta">${ago(c.updated_at)}</span></span>
+      <span class="ri-q">${esc(c.last_user)}</span>
+      <span class="ri-meta">${c.count} question${c.count === 1 ? "" : "s"}${sub ? ` · ${esc(sub)}` : ""}${c.missing ? " · this part is no longer in the diagram" : ""}</span></button>`;
+  }).join("");
+  hydrateIcons(box);
+  $$(".recent-item", box).forEach((b) => b.onclick = () => goToChat(chats[+b.dataset.i]));
+}
+
+async function goToChat(c) {
+  closePopovers();
+  if (state.mode === "code") closeCode();
+  state.view = "chat";
+  if (!c.path) {                                    // whole-codebase chat: reopen where it was last asked
+    if ((c.view || "") !== state.path) await selectRepo(state.repo.id, c.view || "");
+    openRepoPanel("chat");
+    return;
+  }
+  const ids = c.path.split("/"), sel = ids.pop(), level = ids.join("/");
+  if (c.missing) {                                // regenerated since: show where it was
+    await selectRepo(state.repo.id, level);
+    return;
+  }
+  if (level === state.path && partById(sel)) { selectPart(sel); return; }
+  await selectRepo(state.repo.id, level, sel);
+}
+
 function closePopovers() { $$(".popover").forEach((p) => p.classList.add("hidden")); }
 
 /* ------------------------------------------------------------ wiring */

@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from .indexer.fs import SKIP_DIRS
@@ -29,7 +30,8 @@ MAX_HITS = 200
 FILE_EXTS = {"py", "pyi", "rs", "go", "ts", "tsx", "js", "jsx", "mjs", "cjs", "c", "cc", "cpp", "cxx", "h", "hh",
              "hpp", "cu", "cuh", "java", "kt", "scala", "swift", "m", "mm", "rb", "php", "cs", "sh", "proto",
              "md", "rst", "txt", "yaml", "yml", "toml", "json", "ini", "cfg", "cmake", "bzl", "bazel", "sql"}
-SEARCH_SECONDS = 15                # budget for one text search (D-030)
+SEARCH_SECONDS = 15
+FALLBACK_FILES = 20_000          # re-scan in Python when ripgrep finds nothing in a folder this small                # budget for one text search (D-030)
 
 
 class BrowseError(ValueError):
@@ -135,10 +137,12 @@ def search(index: dict, query: str, limit: int = MAX_HITS) -> dict:
     if rg:
         # Streamed and budgeted (D-030): stop reading at `limit` hits or SEARCH_SECONDS, whichever
         # comes first, so a huge folder can't hang the request or buffer unbounded output.
+        # --no-ignore-parent: ignore files *above* the codebase folder (common in big monorepo
+        # checkouts) must not hide the codebase's own files (D-032).
         proc = subprocess.Popen([rg, "--fixed-strings", "--ignore-case", "--line-number", "--no-heading",
                                  "--color=never", "--max-columns=300", "--max-filesize=1M", "--max-count=20",
-                                 "--", query, "."], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True)
+                                 "--no-ignore-parent", "--", query, "."], cwd=repo, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
         timer = threading.Timer(SEARCH_SECONDS, proc.kill)
         timer.start()
         try:
@@ -154,9 +158,17 @@ def search(index: dict, query: str, limit: int = MAX_HITS) -> dict:
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
-    else:
+        # ripgrep failed (exit 2) or its ignore rules hid everything: scan the indexed files
+        # instead (bounded), so search agrees with the file tree (D-032).
+        if not hits and not timed_out and (proc.returncode == 2 or len(file_tree(index)["files"]) <= FALLBACK_FILES):
+            rg = None
+    if not rg:
         needle = query.lower()
+        deadline = time.monotonic() + SEARCH_SECONDS
         for f in file_tree(index)["files"]:
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
             if f["size"] > MAX_VIEW_BYTES:
                 continue
             try:

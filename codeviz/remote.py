@@ -82,6 +82,7 @@ class RemoteConfig:
     # "openai_compat=<base_url>". Empty = browse-only.
     allow_providers: list[str] = field(default_factory=list)
     caps: list[str] = field(default_factory=list)       # chat-capability ceiling: subset of web, mcp
+    mcp_servers: list[str] | None = None                # D-032: only these MCP servers (None = all)
     run_dir: Path | None = None
     max_entries: int = 1_000_000                      # scan budget per indexing run
     scan_seconds: float = 1200
@@ -144,4 +145,4 @@ class RemoteConfig:
 
     def describe(self) -> dict:
         return {"roots": [str(r) for r in self.roots], "providers": list(self.allow_providers),
-                "caps": list(self.caps), "browse_only": not self.allow_providers}
+                "caps": list(self.caps), "mcp_servers": self.mcp_servers, "browse_only": not self.allow_providers}

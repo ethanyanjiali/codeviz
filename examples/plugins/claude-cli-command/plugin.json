@@ -1,9 +1,21 @@
 {
   "id": "claude-cli-example",
   "label": "Claude CLI (example command plugin)",
-  "protocol": "codeviz-provider/1.1",
-  "capabilities": ["web", "mcp", "shell"],
-  "command": ["python3", "adapter.py"],
-  "models": ["default", "opus", "sonnet"],
-  "note": "Template: wraps the `claude` CLI. Copy this folder and change CLI in adapter.py to wrap an internal Codex / Claude Code build."
+  "protocol": "codeviz-provider/1.2",
+  "capabilities": [
+    "web",
+    "mcp",
+    "shell"
+  ],
+  "command": [
+    "python3",
+    "adapter.py"
+  ],
+  "models": [
+    "default",
+    "opus",
+    "sonnet"
+  ],
+  "note": "Template: wraps the `claude` CLI. Copy this folder and change CLI in adapter.py to wrap an internal Codex / Claude Code build.",
+  "mcp_allowlist": true
 }

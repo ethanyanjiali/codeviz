@@ -6,6 +6,56 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-033 · 2026-12-09 · MCP server allowlist for the chat agent
+**Decision:** the chat agent's MCP switch can be narrowed to named servers.
+- **Where it's set:** Settings → Model → Chat agent lists the servers the provider's CLI would load (`POST /api/mcp-servers`: `claude mcp list`, `codex mcp list --json`, or a plugin's `mcp_servers` op), with "All of the CLI's servers" (default, the previous behaviour) or "Only the ones I pick". A remote connection can also carry a server list (`--mcp-server NAME`, Settings → Connections), which narrows the pick or supplies it.
+- **How it's enforced:**
+  - Claude Code: `--permission-mode dontAsk` plus `--allowedTools <built-ins> mcp__<server>…` instead of `bypassPermissions`. Other servers still start, but their tools are refused. Verified with real servers: the allowed server's tool ran, the other's was denied.
+  - Codex: every other configured server is disabled with `-c mcp_servers.<name>.enabled=false`; if the list can't be read, MCP is off entirely.
+  - Plugins: protocol `codeviz-provider/1.2` with `"mcp_allowlist": true` receives `capabilities.mcp_servers` and answers `{"op": "mcp_servers"}`.
+  - Providers that can't limit servers (Antigravity, Grok, 1.0/1.1 plugins) get **no MCP** whenever a list applies (fail closed).
+- **Recorded in chat:** the message's "used" line shows `mcp: docs-search`.
+
+**Why:** feedback from a first real dev-box setup. The box CLI's MCP servers mixed internal-docs search with tools that can change configuration, and one switch turned them all on together. Users need docs search on while anything that changes things stays off.
+**Implications:**
+- Backward compatible: no list means all servers, exactly as before. Saved settings, 1.0/1.1 plugins and connections without a list are unchanged, and launch ids of connections without a list are the same, so there's no needless backend restart.
+- Listing can start and health-check every server, so it runs only while Settings → Model is open and is cached for 5 minutes.
+- The example plugin and the agent guide were moved to 1.2.
+
+## D-032 · 2026-12-09 · Remote boxes: shared SSH sign-in with second factor; first-real-box fixes
+**Decision:** every ssh call to a box runs over one app-managed control connection.
+- **Options:** `ControlMaster=auto`, `ControlPath=~/.codeviz/ssh/%C` (or `/tmp/codeviz-<uid>/%C` when the home path is too long), `ControlPersist=8h`. No `~/.ssh/config` changes are needed.
+- **Passcode or second factor:** when ssh reports one is needed (`Permission denied (keyboard-interactive|password)` or "partial success"), the app opens Terminal with `ssh -o ControlMaster=yes … -f -N <host>`, polls `ssh -O check` (up to 5 minutes) and retries the step.
+- **Reconnects** use the same path. If the sign-in isn't finished, the reconnect loop stops and the box's window offers "Sign in again", rather than opening Terminal windows repeatedly.
+- **The tunnel** is a forward on the control connection (`-O forward`, `-O cancel` on close), watched with `-O check` every 5 s. Verified against a real OpenSSH server: a multiplexed `ssh -N -L` exits immediately, so a long-running tunnel process can't be used once multiplexing is on.
+- **Error cards** now distinguish `second_factor`, `key_rejected`, `host_key`, `unknown_host` and `unreachable`.
+
+**Also, from the same first-box feedback:**
+- **Backend start:** the box backend is detached with `( trap '' HUP; exec setsid … ) &` instead of `nohup`. macOS's nohup breaks under sshd; found by testing against a real sshd.
+- **Package index:** bundle builds read the package-index settings (`UV_INDEX_URL`, `SSL_CLIENT_CERT`, `SSL_CERT_FILE`, proxies…) from the login shell, because Finder-launched apps don't inherit them.
+- **FastAPI floor:** lowered to 0.165.2 so direct installs from slightly older private mirrors work. The lock still resolves 0.166.0.
+- **Text search:** passes `--no-ignore-parent`, so ignore files above the codebase folder (common in monorepo checkouts) can't hide everything. If ripgrep fails or finds nothing in a codebase of 20,000 files or fewer, the indexed files are scanned directly, within the same 15 s budget.
+- **Docs:** REMOTE.md now explains which plugin folder a hand-started backend uses (`CODEVIZ_HOME`).
+
+**Why:** the first real dev box accepted the SSH certificate and then required a passcode, so with `BatchMode=yes` Connect could never succeed. The other items came from the same setup report.
+**Implications:**
+- Host keys are still only ever accepted by the user's own ssh (`StrictHostKeyChecking=yes`, also in the Terminal sign-in).
+- A sign-in lasts until the control connection has been idle for 8 hours. Closing a box window cancels its forward but keeps the control connection, so reopening within that time needs no new sign-in.
+
+## D-031 · 2026-12-09 · Recent conversations menu
+**Decision:** a history button in the top bar lists every conversation in the current codebase,
+newest first — the component path ("Scheduler › Batch Formation & Policy", or "Whole codebase" with
+the level it was asked from), the last question, question count and time. A click goes back: dives
+to the level, selects the part and opens its Chat tab (or reopens the whole-codebase chat at that
+level). `GET /api/repos/{id}/chats` builds the names from the stored levels; `Store.list_chats`
+reads the chat files (sorting chats saved before `updated_at` existed by file time). A chat whose
+part no longer exists after a level was regenerated is marked and opens that level instead.
+
+**Why:** conversations are spread over many parts and levels; without a list there was no way back
+to one except remembering where it was.
+
+---
+
 ## D-030 · 2026-12-09 · Remote dev boxes (PLAN-0.8 Phase 1); chat answers link to code
 **Decision:** the backend can run on a remote dev box over SSH; the Mac shows it in its own window.
 AI runs on the box (Phase 2 — AI on the Mac via a narrow MCP — and Phase 3 declarations are deferred

@@ -11,6 +11,7 @@ Run: `uv run codeviz` (see codeviz/__main__.py) or `uv run uvicorn codeviz.serve
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Callable
@@ -26,7 +27,7 @@ from .indexer import analyze_repo, code_highlights, modules_in_scope
 from .indexer.fs import Budget
 from .jobs import JobManager
 from .llm import PRESETS, Provider, ProviderConfig, make_provider
-from .llm.providers import caps
+from .llm.providers import caps, mcp_allowlist
 from .llm.plugin_guide import build_guide, write_guide
 from .llm.plugins import as_dicts as plugin_dicts
 from .llm.plugins import default_plugin_dirs, discover, make_plugin_provider
@@ -39,6 +40,11 @@ from .errors import UserError
 from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class McpServersIn(BaseModel):
+    provider: "ProviderIn"
+    refresh: bool = False
 
 
 class ProviderIn(BaseModel):
@@ -366,17 +372,80 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         running[(rid, path)] = job.id
         return job.to_dict()
 
-    def effective_caps(cfg: ProviderConfig, requested: dict) -> dict:
-        """What the user asked for, limited to what this provider supports (D-026) and, on a
-        remote backend, to the connection's ceiling (never shell; D-030)."""
-        if remote:
-            requested = {k: v for k, v in caps(requested).items() if k in remote.caps}
+    def provider_traits(cfg: ProviderConfig) -> tuple[set, bool]:
+        """(chat capabilities the provider supports, whether it can limit MCP to named servers)."""
         if cfg.kind == "plugin":
             info = next((p for p in discover(plugin_dirs) if p.id == cfg.plugin), None)
-            supported = set(info.capabilities) if info else set()
-        else:
-            supported = {c for p in PRESETS if p["kind"] == cfg.kind for c in p.get("capabilities", [])}
-        return {k: v and k in supported for k, v in caps(requested).items()}
+            return (set(info.capabilities) if info else set()), bool(info and info.mcp_allowlist)
+        presets = [p for p in PRESETS if p["kind"] == cfg.kind]
+        return ({c for p in presets for c in p.get("capabilities", [])},
+                any(p.get("mcp_allowlist") for p in presets))
+
+    def effective_caps(cfg: ProviderConfig, requested: dict) -> dict:
+        """What the user asked for, limited to what this provider supports (D-026) and, on a
+        remote backend, to the connection's ceiling (never shell; D-030). MCP servers (D-032):
+        the user's pick, narrowed by the connection's server list; a provider that can't limit
+        servers gets no MCP at all when a list applies (fail closed)."""
+        allow = mcp_allowlist(requested)
+        if remote:
+            requested = {k: v for k, v in caps(requested).items() if k in remote.caps}
+            if remote.mcp_servers is not None:
+                allow = list(remote.mcp_servers) if allow is None else [x for x in allow if x in remote.mcp_servers]
+        supported, can_limit = provider_traits(cfg)
+        out = {k: v and k in supported for k, v in caps(requested).items()}
+        if out["mcp"] and allow is not None:
+            if can_limit and allow:
+                out["mcp_servers"] = allow
+            else:
+                out["mcp"] = False
+        return out
+
+    mcp_cache: dict[str, tuple[float, dict]] = {}
+
+    @app.post("/api/mcp-servers")
+    def mcp_servers(body: "McpServersIn"):
+        """Which MCP servers the chat agent would load with this provider (D-032), so the user can
+        see what the MCP switch turns on and pick some. Cached for 5 minutes (listing can start
+        and health-check every server)."""
+        cfg = provider_cfg(body.provider)
+        supported, can_limit = provider_traits(cfg)
+        key = f"{cfg.kind}:{cfg.plugin or ''}:{cfg.base_url or ''}"
+        hit = mcp_cache.get(key)
+        if hit and not body.refresh and time.time() - hit[0] < 300:
+            return hit[1]
+        servers = provider_factory(cfg).list_mcp_servers() if "mcp" in supported else None
+        ceiling = remote.mcp_servers if remote else None
+        out = {"supported": "mcp" in supported, "can_limit": can_limit, "listed": servers is not None,
+               "servers": servers or [], "ceiling": ceiling}
+        mcp_cache[key] = (time.time(), out)
+        return out
+
+    @app.get("/api/repos/{rid}/chats")
+    def list_chats(rid: str):
+        """Recent conversations (for the Recent chats menu): each with the names along its path
+        (["Scheduler", "Batch Formation"]; [] = the whole-codebase chat). A part whose level is gone
+        keeps its id as its name."""
+        need_repo(rid)
+        levels: dict[str, dict | None] = {}
+
+        def names(path: str) -> tuple[list[str], bool]:
+            out, lp, missing = [], "", False
+            for pid in [p for p in path.split("/") if p]:
+                if lp not in levels:
+                    rec = store.get_level(rid, lp)
+                    levels[lp] = {p["id"]: p["name"] for p in rec["result"]["parts"]} if rec else None
+                name = (levels[lp] or {}).get(pid)
+                missing = missing or name is None
+                out.append(name or pid)
+                lp = f"{lp}/{pid}" if lp else pid
+            return out, missing
+
+        out = []
+        for c in store.list_chats(rid):
+            n, missing = names(c["path"])
+            out.append({**c, "names": n, "missing": missing,       # part gone after a regeneration
+                        "view_names": names(c["view"])[0] if c["view"] else []})
+        return out
 
     # ---- conversations about a selected part
     @app.get("/api/repos/{rid}/chat")
@@ -418,7 +487,9 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                               overview=overview, view_chain=view_chain, view_level=view_level,
                               capabilities=agent_caps)
             model = getattr(provider, "last_model", None) or cfg.model
-            used = [k for k, v in agent_caps.items() if v]
+            used = [k for k, v in agent_caps.items() if v is True]
+            if agent_caps.get("mcp_servers"):
+                used = [f"mcp: {', '.join(agent_caps['mcp_servers'])}" if k == "mcp" else k for k in used]
             msgs = [*history, {"role": "assistant", "content": reply, "model": model,
                                **({"capabilities": used} if used else {})}]
             return store.save_chat(rid, body.path, msgs, provider_meta(cfg))

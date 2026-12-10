@@ -61,7 +61,7 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `web/` | UI (plain JS; CDN: dagre for layout, marked + DOMPurify for chat markdown) | JSON API below; deep links `#repo=…`/`#open=…`/`#settings=…` | — |
 | `codeviz/codebrowse.py` | Read-only code browsing for the UI: file tree with part ownership, file read, text search, definitions | `file_owners`, `file_tree`, `read_file`, `search`, `definitions` (repo-confined) | — |
 | `codeviz/errors.py` | `UserError(title, hint, detail, kind)` → job `error_info` → UI error card | raise it for expected failures | — |
-| `desktop/remote.js` | Remote connections over system `ssh` (D-030): probe, package bundle (built on the Mac from uv.lock), checksum-verified install, token via stdin, backend reuse/restart, loopback tunnel, protocol check, reconnect | `Connection(conn, io).connect()/reconnect()/close()`, `buildBundle`, `validateConnection`; tests in `desktop/test/remote.test.js` | — |
+| `desktop/remote.js` | Remote connections over system `ssh` (D-030): probe, package bundle (built on the Mac from uv.lock), checksum-verified install, token via stdin, backend reuse/restart, loopback tunnel, protocol check, reconnect. Shared sign-in over one control connection, Terminal sign-in for passcode/second-factor boxes, tunnel = `-O forward` (`MuxTunnel`) (D-032) | `Connection(conn, io).connect()/reconnect()/close()`, `buildBundle`, `validateConnection`, `sshOpts`, `signInScript`, `explainSsh(...).kind`; tests in `desktop/test/remote.test.js` | — |
 | `desktop/updater.js` | In-app updates: GitHub latest release, asset pick, sha256-verified download, bundle swap script | `checkLatest`, `download`, `installScript`, `selfUpdateBlocker`; tests in `desktop/test/` | — |
 | `desktop/` | Electron shell: spawns the backend via `uv` (bundled in release builds, D-022), native window, `codeviz://` scheme, single instance, discovery file | `docs/INTEGRATION.md` | Bump `UV_VERSION` in scripts/release.js to update the bundled uv |
 
@@ -79,7 +79,9 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `DELETE /api/repos/{id}` | Forget a codebase (index, levels, chats); never touches the source |
 | `GET /api/repos/{id}/code?path=` | Code tab data for a part, or the whole repo with `path=""`: `start` (AI-picked places with reasons; `start_source` diagram/guide), `groups` (parts one level down with taglines + key items), plus entry points, central files, symbols (D-029) |
 | `GET /api/health` | Open (no token): `{ok, app, api, mode, protocol {name, version}, features, boot_id}` |
-| `GET /api/connection` | `{mode: "local"}` or `{mode: "remote", host, roots, providers, caps, browse_only}` (D-030) |
+| `GET /api/connection` | `{mode: "local"}` or `{mode: "remote", host, roots, providers, caps, mcp_servers, browse_only}` (D-030, D-033) |
+| `POST /api/mcp-servers` | `{provider, refresh?}` → `{supported, can_limit, listed, servers: [{name, status}], ceiling}`: the MCP servers the chat agent would load (D-033; cached 5 min) |
+| `GET /api/repos/{id}/chats` | Recent conversations, newest first: `{path, names, missing, view, view_names, count, last_user, last_reply, updated_at}` (D-031) |
 | `POST /api/jobs/{id}/cancel` | Cooperative cancel; the job ends with status `cancelled` |
 | `POST /api/repos/{id}/guide` | `{provider, path}` → job: AI picks where to start reading (`CodeGuide`), verified and stored in `guides/<path>.json` (D-029) |
 | `GET /api/repos/{id}/tree?level=` | Every file, tagged with the part (of diagram level `level`) that owns it; `parts` legend; `repo` path |

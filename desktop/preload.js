@@ -1,5 +1,5 @@
 // Marks the page as running inside the desktop app (CSS leaves room for the traffic lights and
-// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.onConnState` / `.update` to the page.
+// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.onConnState` / `.retryConnection` / `.update` to the page.
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld("codevizDesktop", {
   },
   // In a remote window: tunnel state changes ("reconnecting" / "connected").
   onConnState: (cb) => ipcRenderer.on("codeviz:conn-state", (_e, s) => cb(s)),
+  retryConnection: () => ipcRenderer.invoke("codeviz:conn-retry"),
   // Updates (Settings → Updates): info, check GitHub, install ("install" swaps the app and
   // relaunches; "download" saves the zip to Downloads), and download progress events.
   update: {

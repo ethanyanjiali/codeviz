@@ -42,6 +42,7 @@
   </div>
   <div class="cluster glass">
     <span id="connPill" class="pill conn-pill hidden" title=""><i class="ic" data-ic="server"></i><span id="connName"></span></span>
+    <button id="recentBtn" class="pill theme-btn" title="Recent conversations"><i class="ic" data-ic="history"></i></button>
     <button id="askBtn" class="pill" title="Ask about the whole codebase"><i class="ic" data-ic="chat"></i><span>Ask</span></button>
     <div id="modeSeg" class="seg mode-seg" role="tablist" aria-label="View">
       <span class="seg-ind"></span>
@@ -58,6 +59,11 @@
 <div id="connBanner" class="conn-banner glass hidden" role="status"></div>
 
 <!-- Repo popover -->
+<div id="recentPop" class="popover glass hidden recent-pop">
+  <div class="pop-title">Recent conversations</div>
+  <div id="recentList" class="recent-list"></div>
+</div>
+
 <div id="repoPop" class="popover glass hidden" style="left:16px">
   <div class="pop-title">Codebases</div>
   <div id="repoList" class="pop-list"></div>
@@ -140,6 +146,13 @@
           <label class="cap"><input type="checkbox" data-cap="mcp"><span><b>MCP servers</b><small>The tools you've set up in the provider's own CLI, e.g. internal docs or wikis.</small></span></label>
           <label class="cap"><input type="checkbox" data-cap="shell"><span><b>Shell</b><small>Run any command, including building or running the repo's code.</small></span></label>
         </div>
+        <div id="mcpPick" class="mcp-pick hidden">
+          <div class="mcp-head"><span>MCP servers the agent may use</span>
+            <select id="mcpMode"><option value="all">All of the CLI's servers</option><option value="some">Only the ones I pick</option></select>
+            <button class="btn sm ghost" id="mcpRefresh" type="button">Refresh list</button></div>
+          <div id="mcpList" class="mcp-list"></div>
+          <p id="mcpNote" class="note"></p>
+        </div>
         <p id="capNote" class="note"></p>
       </section>
 
@@ -182,7 +195,8 @@
             <input id="cnProvExtra" placeholder="more ids, comma-separated: plugin:my-gateway, openai_compat=https://llm.example.com/v1" spellcheck="false"></div>
           <div class="field"><span>Chat agent may use (shell is never allowed on a remote box)</span>
             <div class="cn-provs"><label><input type="checkbox" data-ccap="web"> Web search &amp; fetch</label>
-              <label><input type="checkbox" data-ccap="mcp"> The box's MCP servers</label></div></div>
+              <label><input type="checkbox" data-ccap="mcp"> The box's MCP servers</label></div>
+            <input id="cnMcp" placeholder="only these MCP servers, comma-separated (empty = all of the box's servers)" spellcheck="false"></div>
           <details class="cn-adv"><summary>Advanced</summary>
             <label class="field"><span>Python on the box (3.13+; default: first python3.14/3.13/python3 on PATH)</span>
               <input id="cnPython" placeholder="/usr/bin/python3.14" spellcheck="false"></label></details>

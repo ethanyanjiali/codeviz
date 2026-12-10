@@ -5,7 +5,7 @@ description = "Local web app that explains an unfamiliar codebase: architecture,
 requires-python = ">=3.13"
 dependencies = [
     "anthropic>=2.18.0",
-    "fastapi>=0.166.0",
+    "fastapi>=0.165.2",
     "openai>=3.66.0",
     "pydantic>=2.14.4",
     "uvicorn[standard]>=0.56.0",
