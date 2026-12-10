@@ -216,6 +216,66 @@ class Store:
     def delete_chat(self, repo_id: str, path: str) -> None:
         (self._dir(repo_id) / "chats" / f"{path_key(path)}.json").unlink(missing_ok=True)
 
+    # ---- past conversations (D-037): "New conversation" archives instead of deleting
+    def _chat_archive(self, repo_id: str, path: str) -> Path:
+        return self._dir(repo_id) / "chats" / "archive" / path_key(path)
+
+    def archive_chat(self, repo_id: str, path: str) -> str | None:
+        """Move the current conversation of `path` into its archive; returns the archive id."""
+        cur = self._dir(repo_id) / "chats" / f"{path_key(path)}.json"
+        rec = self._read(cur) if cur.exists() else None
+        if not rec or not rec.get("messages"):
+            cur.unlink(missing_ok=True)
+            return None
+        aid = str(int((rec.get("meta") or {}).get("updated_at", time.time()) * 1000))
+        self._write(self._chat_archive(repo_id, path) / f"{aid}.json", rec)
+        cur.unlink(missing_ok=True)
+        return aid
+
+    def chat_archive(self, repo_id: str, path: str) -> list[dict]:
+        d = self._chat_archive(repo_id, path)
+        out = []
+        for f in sorted(d.glob("*.json"), reverse=True) if d.is_dir() else []:
+            try:
+                rec = self._read(f) or {}
+            except (OSError, ValueError):
+                continue
+            msgs = rec.get("messages") or []
+            users = [m for m in msgs if m.get("role") == "user"]
+            out.append({"id": f.stem, "updated_at": (rec.get("meta") or {}).get("updated_at"), "count": len(users),
+                        "first_user": (users[0]["content"] if users else "")[:200]})
+        return out
+
+    def get_archived_chat(self, repo_id: str, path: str, aid: str) -> dict | None:
+        if not re.fullmatch(r"\d{1,16}", aid or ""):
+            return None
+        return self._read(self._chat_archive(repo_id, path) / f"{aid}.json")
+
+    def restore_chat(self, repo_id: str, path: str, aid: str) -> dict | None:
+        """Make an archived conversation current again (the current one is archived first)."""
+        rec = self.get_archived_chat(repo_id, path, aid)
+        if rec is None:
+            return None
+        self.archive_chat(repo_id, path)
+        (self._chat_archive(repo_id, path) / f"{aid}.json").unlink(missing_ok=True)
+        return self.save_chat(repo_id, path, rec["messages"], rec.get("meta"))
+
+    def move_chat(self, repo_id: str, old: str, new: str) -> bool:
+        """Re-attach a conversation to a renamed part (D-037). If `new` already has one, the moved
+        conversation goes into `new`'s archive instead of overwriting it."""
+        src = self._dir(repo_id) / "chats" / f"{path_key(old)}.json"
+        rec = self._read(src) if src.exists() else None
+        if not rec:
+            return False
+        dst = self._dir(repo_id) / "chats" / f"{path_key(new)}.json"
+        if dst.exists():
+            aid = str(int((rec.get("meta") or {}).get("updated_at", time.time()) * 1000))
+            self._write(self._chat_archive(repo_id, new) / f"{aid}.json", rec)
+        else:
+            self.save_chat(repo_id, new, rec["messages"], {**(rec.get("meta") or {}), "moved_from": old})
+        src.unlink(missing_ok=True)
+        return True
+
     # ---- comparisons (D-034)
     @staticmethod
     def comparison_id(repo_ids: list[str]) -> str:
@@ -260,6 +320,30 @@ class Store:
 
     def get_comparison_chat(self, cid: str) -> dict:
         return self._read(self._cmp(cid, ".chat")) or {"meta": {}, "messages": []}
+
+    def archive_comparison_chat(self, cid: str) -> None:
+        rec = self.get_comparison_chat(cid)
+        if rec.get("messages"):
+            aid = str(int((rec.get("meta") or {}).get("updated_at", time.time()) * 1000))
+            self._write(self.root / "comparisons" / "archive" / cid / f"{aid}.json", rec)
+        self._cmp(cid, ".chat").unlink(missing_ok=True)
+
+    def comparison_chat_archive(self, cid: str) -> list[dict]:
+        self._cmp(cid)                                    # validates the id
+        d = self.root / "comparisons" / "archive" / cid
+        out = []
+        for f in sorted(d.glob("*.json"), reverse=True) if d.is_dir() else []:
+            rec = self._read(f) or {}
+            users = [m for m in rec.get("messages") or [] if m.get("role") == "user"]
+            out.append({"id": f.stem, "updated_at": (rec.get("meta") or {}).get("updated_at"), "count": len(users),
+                        "first_user": (users[0]["content"] if users else "")[:200]})
+        return out
+
+    def get_archived_comparison_chat(self, cid: str, aid: str) -> dict | None:
+        self._cmp(cid)
+        if not re.fullmatch(r"\d{1,16}", aid or ""):
+            return None
+        return self._read(self.root / "comparisons" / "archive" / cid / f"{aid}.json")
 
     def save_comparison_chat(self, cid: str, messages: list[dict], meta: dict | None = None) -> dict:
         rec = {"meta": {**(meta or {}), "updated_at": time.time()}, "messages": messages}

@@ -7,7 +7,7 @@ Public API:
     modules_in_scope(index, prefixes) -> set[str]
 """
 
-from .core import analyze_repo
+from .core import INDEXER_VERSION, analyze_repo
 from .views import areas_text, code_areas, level_coverage, assign_groups, code_highlights, modules_in_scope, outline_for_llm
 
-__all__ = ["analyze_repo", "areas_text", "assign_groups", "code_areas", "level_coverage", "code_highlights", "modules_in_scope", "outline_for_llm"]
+__all__ = ["INDEXER_VERSION", "analyze_repo", "areas_text", "assign_groups", "code_areas", "level_coverage", "code_highlights", "modules_in_scope", "outline_for_llm"]

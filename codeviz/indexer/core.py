@@ -13,6 +13,11 @@ from .fs import BUDGET, Budget, BudgetExceeded, SKIP_DIRS, is_test_file, read_te
 from .model import ModuleInfo
 from .regex_langs import LANG_BY_EXT
 
+
+# Bump whenever indexing rules change in a way that finds different code (D-037), so existing
+# indexes are flagged as outdated and re-indexed. 1 = before D-036 (field absent), 2 = D-036.
+INDEXER_VERSION = 2
+
 def analyze_repo(repo_path: str, include_tests: bool = False,
                  include: list[str] | None = None, languages: list[str] | None = None,
                  budget: Budget | None = None) -> dict:
@@ -160,6 +165,7 @@ def _analyze(repo_path: str, include_tests: bool = False,
     return {
         "repo": str(repo),
         "repo_name": repo.name,
+        "indexer_version": INDEXER_VERSION,    # D-037: older/missing = re-index to pick up indexer fixes
         "fingerprint": fingerprint,
         "revision": revision,                 # {"vcs", "id"} or None (D-030)
         "options": {"include_tests": include_tests, "include": include, "languages": languages},

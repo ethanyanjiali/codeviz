@@ -84,7 +84,9 @@ Slow work (clone+index, LLM calls) runs as background jobs (`jobs.JobManager`); 
 | `GET /api/connection` | `{mode: "local"}` or `{mode: "remote", host, roots, providers, caps, mcp_servers, browse_only}` (D-030, D-033) |
 | `GET /api/repos/{rid}/level?path=&version=` | a level (or an earlier version of it); `meta.coverage = {covered, missing}` (D-036) |
 | `GET /api/repos/{rid}/level/versions?path=` | earlier versions, newest first: `{version, created_at, revision, model, coverage}` |
-| `GET /api/repos/{rid}/freshness` | `{indexed, current, changed, can_pull}`: has the code moved on since it was indexed |
+| `GET /api/repos/{rid}/freshness` | `{indexed, current, changed, indexer_outdated, indexer_version, current_indexer_version, files, can_pull}` (D-036, D-037) |
+| `DELETE /api/repos/{rid}/chat?path=` | new conversation: archives the current one → `{archived}` (D-037) |
+| `GET /api/repos/{rid}/chat/archive?path=[&id=]` · `POST /api/repos/{rid}/chat/restore` | past conversations of a part: list / one / make current again |
 | `POST /api/repos/{rid}/refresh` | job: pull (git-URL codebases on this Mac) + re-index → `{before, after, changed, files_before, files_after}` |
 | `GET /api/repos/{rid}/snapshot` | top-level diagram + code structure (paths, imports, class/function names and lines, hashes; no file contents) for a comparison built on another machine (D-035) |
 | `GET /api/comparisons` | saved comparisons, newest first: `{id, repos, names, mode, headline, chat_count, chat_updated_at, last_user}` (D-034) |
