@@ -39,6 +39,7 @@ const ICON_PATHS = {
   data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   interface: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  export: '<path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
   compare: '<rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/>',
   route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>',
@@ -100,8 +101,11 @@ async function api(path, opts = {}) {
   return r.json();
 }
 
-async function waitJob(job, onLog = () => {}, backend = null) {
+// `scrollBox`: a chat whose progress lines grow while this runs. It follows the newest line only
+// while the reader is already at the bottom, so scrolling up to read stays put.
+async function waitJob(job, onLog = () => {}, backend = null, scrollBox = null) {
   if (job.cached) return job.result;
+  if (scrollBox) { const f = onLog; onLog = (log) => keepBottom(scrollBox, () => f(log)); }
   // Poll the machine the job was submitted to, fixed now: state.backend follows whatever codebase
   // is open, and polling another machine for this job id gets a 404 (D-046).
   backend = backend ?? state.backend;
@@ -1054,11 +1058,46 @@ function applyCam(mode) {
   world.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
 }
 
+/* ---- resizable right panel (component/codebase panel and comparison panel share one width) */
+const PANEL_MIN = 360, PANEL_DEFAULT = 440;
+const panelMax = () => Math.max(PANEL_MIN, Math.floor(innerWidth * 0.5));
+function panelWidth() { return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--panel-w")) || PANEL_DEFAULT; }
+function setPanelWidth(w, save = true) {
+  w = Math.round(Math.min(panelMax(), Math.max(PANEL_MIN, w)));
+  document.documentElement.style.setProperty("--panel-w", `${w}px`);
+  if (save) localStorage.setItem("codeviz.panelW", String(w));
+  return w;
+}
+function wirePanelResize() {
+  setPanelWidth(+localStorage.getItem("codeviz.panelW") || PANEL_DEFAULT, false);
+  addEventListener("resize", () => setPanelWidth(+localStorage.getItem("codeviz.panelW") || PANEL_DEFAULT, false));
+  for (const host of [$("#panel"), $("#cmpPanel")]) {
+    const h = document.createElement("div");
+    h.className = "panel-resize";
+    h.title = "Drag to resize · double-click to reset";
+    host.appendChild(h);
+    h.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      h.setPointerCapture(e.pointerId);
+      const right = host.getBoundingClientRect().right;
+      document.body.classList.add("panel-resizing");
+      const move = (ev) => setPanelWidth(right - ev.clientX);
+      const up = () => {
+        h.removeEventListener("pointermove", move); h.removeEventListener("pointerup", up);
+        document.body.classList.remove("panel-resizing");
+        $$("#chatInput, #cpInput").forEach((t) => autosize(t));
+      };
+      h.addEventListener("pointermove", move); h.addEventListener("pointerup", up);
+    });
+    h.addEventListener("dblclick", () => setPanelWidth(PANEL_DEFAULT));
+  }
+}
+
 function viewport() {
   const panelOpen = $("#panel").classList.contains("open");
   // The walkthrough panel sits on the LEFT (D-040d), so the component panel/chat can stay open on the right.
   const walkOpen = !$("#walkBar").classList.contains("hidden");
-  const left = walkOpen ? 16 + 460 + 24 : 24, top = 76, right = innerWidth - (panelOpen ? 440 + 40 : 24), bottom = innerHeight - 24;
+  const left = walkOpen ? 16 + 460 + 24 : 24, top = 76, right = innerWidth - (panelOpen ? panelWidth() + 40 : 24), bottom = innerHeight - 24;
   return { left, top, w: right - left, h: bottom - top };
 }
 
@@ -1384,7 +1423,33 @@ async function enrichExplain(part) {
 }
 
 /* ------------------------------------------------------------ chat */
+// D-050: MCP is switched on, but the CLI has no MCP servers Codeviz can use (e.g. only claude.ai
+// connectors, which don't load in headless runs): say so above the input instead of letting the
+// agent silently lack private-doc access. Server-side listing is cached for 5 minutes.
+async function checkMcpWarning(el) {
+  if (!el) return;
+  el.classList.add("hidden");
+  const c = agentCaps(), s = supportedCaps();
+  if (!(c.mcp && s.has("mcp")) || !state.provider) return;
+  const k = state.provider.kind || "", key = `codeviz.mcpWarnDismissed.${state.provider.preset || k}`;
+  const who = /claude_code/.test(k) ? "Claude Code" : /codex/.test(k) ? "Codex" : currentPreset()?.label?.split(" (")[0] || "This provider";
+  if (localStorage.getItem(key)) return;
+  let info;
+  try { info = await api("/api/mcp-servers", { method: "POST", backend: state.mbackend, body: { provider: providerBody() } }); } catch { return; }
+  if (!info.listed || info.usable > 0) return;
+  const howTo = /codex/i.test(state.provider.kind) ? "add servers under <code>mcp_servers</code> in <code>~/.codex/config.toml</code>"
+    : /claude/i.test(state.provider.kind) ? "add them with <code>claude mcp add --scope user …</code>" : "add MCP servers to its configuration";
+  const connectors = (info.servers || []).some((x) => x.usable === false);
+  el.innerHTML = `<span>MCP is on, but ${esc(who)} has no MCP servers Codeviz can use, so private docs (Google Docs, internal wikis) can't be read`
+    + `${connectors ? "; claude.ai connectors don't load in Codeviz's runs" : ""}. To fix it, ${howTo}. The public web still works.</span>`
+    + `<button class="icon-btn sm" title="Don't show again">${icon("x")}</button>`;
+  $("button", el).onclick = () => { localStorage.setItem(key, "1"); el.classList.add("hidden"); };
+  el.classList.remove("hidden");
+}
+
 async function loadChat(path) {
+  state.chatArchive = null;
+  checkMcpWarning($("#chatMcpWarn"));
   renderChatAbout();
   const part = path ? partById(state.sel) : null;
   const crumbs = part ? [state.repo.repo_name, ...state.trail.map((t) => t.name), part.name]
@@ -1489,9 +1554,23 @@ const stampNote = (m) => {
   const now = state.repo?.revision?.id;
   return m.revision && now && m.revision !== now ? ` · answered at ${m.revision.slice(0, 8)}; the code has changed since` : "";
 };
+// D-050: what the answer actually used beyond reading the code ("searched the web 2× · Google Drive
+// (MCP)"). Answers saved before 0.10.6 only know which capabilities were switched on.
+function usedText(m) {
+  const u = m.tools_used;
+  if (u && typeof u === "object") {
+    const parts = [];
+    if (u.web) parts.push(`the web${u.web > 1 ? ` (${u.web}×)` : ""}`);
+    for (const [srv, n] of Object.entries(u.mcp || {})) parts.push(`${srv} via MCP${n > 1 ? ` (${n}×)` : ""}`);
+    if (u.shell) parts.push(`${u.shell} shell command${u.shell > 1 ? "s" : ""}`);
+    return parts.length ? `used ${parts.join(" · ")}` : "";
+  }
+  return m.capabilities?.length ? `${m.capabilities.join(" · ")} were on` : "";
+}
+
 const msgHtml = (m) => m.role === "user"
   ? `${m.about ? `<div class="msg-view">about ${esc(m.about)}</div>` : m.view ? `<div class="msg-view">asked while viewing ${esc(m.view.split("/").join(" › "))}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`
-  : `<div class="msg bot">${md(m.content)}${m.capabilities?.length || stampNote(m) ? `<div class="msg-caps">${m.capabilities?.length ? `used ${esc(m.capabilities.join(" · "))}` : ""}${esc(stampNote(m))}</div>` : ""}</div>`;
+  : `<div class="msg bot">${md(m.content)}${usedText(m) || stampNote(m) ? `<div class="msg-caps">${esc(usedText(m))}${esc(stampNote(m))}</div>` : ""}</div>`;
 
 // A conversation shown read-only (a past one, or one whose part left the diagram), with actions.
 function showThread(box, messages, banner, actions = []) {
@@ -1545,8 +1624,7 @@ async function sendChat(text) {
       if (el) el.innerHTML = all.slice(-4).map((s) => `<div>${esc(s.replace(/^\[\d+\]\s*/, ""))}</div>`).join("");
       const lab = $("#pending .shimmer");
       if (lab && all.length) lab.textContent = `Reading the code · ${all.length} step${all.length > 1 ? "s" : ""}`;
-      box.scrollTop = box.scrollHeight;
-    });
+    }, null, box);
     delete state.chatBusy[path];
     if (here()) renderMessages(rec.messages, path ? partById(state.sel) : null);
   } catch (e) {
@@ -1558,10 +1636,21 @@ async function sendChat(text) {
   }
 }
 
-function autosize() {
-  const t = $("#chatInput");
+// Run `update`, then stay pinned to the bottom only if the reader was there before it.
+function keepBottom(box, update) {
+  const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+  update();
+  if (pinned) box.scrollTop = box.scrollHeight;
+}
+
+// Chat inputs grow with the text, up to 40% of their panel (at least 120px), then scroll.
+function autosize(t = $("#chatInput")) {
+  if (!t) return;
+  const panel = t.closest(".panel, .cmp-panel");
+  const max = Math.max(120, Math.round((panel?.clientHeight || innerHeight) * 0.4));
+  t.style.maxHeight = `${max}px`;
   t.style.height = "auto";
-  t.style.height = `${Math.min(t.scrollHeight, 160)}px`;
+  t.style.height = `${Math.min(t.scrollHeight, max)}px`;
 }
 
 /* ------------------------------------------------------------ code browser (PLAN-0.7 §5-6) */
@@ -2357,10 +2446,12 @@ const cmpMsgHtml = (m) => {
     return `<span class="acc ${tag[0]}" title="${esc(tag[2])}">${esc(k)}: ${tag[1]}</span>`
       + (tag[0] === "gap" && why ? `<span class="acc-why">${esc(why)}</span>` : "");
   }).join("");
-  return `<div class="msg bot">${md(m.content)}${acc ? `<div class="msg-access">${acc}</div>` : ""}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
+  return `<div class="msg bot">${md(m.content)}${acc ? `<div class="msg-access">${acc}</div>` : ""}${usedText(m) ? `<div class="msg-caps">${esc(usedText(m))}</div>` : ""}</div>`;
 };
 
 async function loadCmpChat() {
+  cmp.archive = null;
+  checkMcpWarning($("#cpMcpWarn"));
   const cid = cmp.rec.meta.id, row = cmp.rec.result.rows.find((r) => r.id === cmp.row);
   $("#cpCtx").textContent = `${cmp.rec.repos.map((r) => r.name).join(" vs ")}${row ? ` · ${row.role}` : ""}`;
   const box = $("#cpMsgs");
@@ -2501,7 +2592,7 @@ async function sendCmpChat(text) {
   // answer to the same question for this one (D-046).
   const turn = crypto.randomUUID ? crypto.randomUUID() : `t-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   cmp.busy = true;
-  $("#cpInput").value = "";
+  $("#cpInput").value = ""; autosize($("#cpInput"));
   if ($(".suggest", box)) box.innerHTML = "";
   $(".cmp-retry", box)?.remove();
   box.insertAdjacentHTML("beforeend", cmpMsgHtml({ role: "user", content: text, row })
@@ -2513,8 +2604,7 @@ async function sendCmpChat(text) {
     await waitJob(job, (log) => {
       const steps = log.filter((l) => /^\[\d+\]/.test(l)), el = $(".cmp-pending .steps", box);
       if (el) el.innerHTML = steps.slice(-4).map((x) => `<div>${esc(x.replace(/^\[\d+\]\s*/, ""))}</div>`).join("");
-      box.scrollTop = box.scrollHeight;
-    }, cb);
+    }, cb, box);
   } catch (e) {
     cmp.busy = false;
     // The job's status is gone (backend restarted, or it was lost in transit). The reply may still
@@ -2606,6 +2696,7 @@ function wireCompare() {
   $("#cpClose").onclick = closeCmpPanel;
   $$("#cpSeg button").forEach((b) => b.onclick = () => setCmpView(b.dataset.cview));
   $("#cpForm").onsubmit = (e) => { e.preventDefault(); sendCmpChat($("#cpInput").value); };
+  $("#cpInput").addEventListener("input", () => autosize($("#cpInput")));
   $("#cpInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendCmpChat($("#cpInput").value); }
   });
@@ -2626,6 +2717,7 @@ function wireCompare() {
         const rec = await api(`/api/comparisons/${cid}/chat/archive?id=${aid}`, { backend: b });
         const when = rec.meta?.updated_at ? new Date(rec.meta.updated_at * 1000).toLocaleString() : "earlier";
         const box = $("#cpMsgs");
+        cmp.archive = aid;
         box.innerHTML = `<div class="thread-banner">Past conversation from ${esc(when)} · read-only<span class="tb-acts"><button class="btn sm" id="cpPastBack">Back</button></span></div>`
           + rec.messages.map(cmpMsgHtml).join("");
         $("#cpPastBack").onclick = loadCmpChat;
@@ -2925,6 +3017,7 @@ function renderWalkBar(steps, cur) {
     <div class="wp-head">
       ${parent ? `<button class="wb-up" id="wbUp" title="Zoom back out to the walkthrough above (Esc)">‹ Back to “${esc(parent.rec.result.title)}” · step ${parent.idx + 1}</button>` : `<span class="wp-label">Walkthrough</span>`}
       <span class="wb-spacer"></span>
+      <button class="icon-btn sm" id="wbExport" title="Export this walkthrough to Atlas or a file">${icon("export")}</button>
       <button class="icon-btn sm" id="wbRegen" title="Trace again from the current code (this version is kept)">${icon("reset")}</button>
       <button class="btn sm ghost wp-exit" id="wbClose" title="Leave walkthrough mode${parent ? " (all levels)" : ""}">Exit walkthrough</button>
     </div>
@@ -2946,6 +3039,7 @@ function renderWalkBar(steps, cur) {
   $("#wbPrev").onclick = () => { wk.idx--; renderWalk(); };
   $("#wbNext").onclick = () => { wk.idx++; renderWalk(); };
   $("#wbClose").onclick = () => stopWalk();
+  $("#wbExport").onclick = (e) => { e.stopPropagation(); exportWalkthrough(e.currentTarget); };
   $("#wbUp")?.addEventListener("click", walkUp);
   $("#wbRegen").onclick = async () => {
     if (!confirm(`Trace “${r.title}” again from the current code? This version is kept in its history.`)) return;
@@ -3446,10 +3540,154 @@ async function goToChat(c) {
   await selectRepo(state.repo.id, level, sel);
 }
 
+/* ------------------------------------------------------------ export (D-048) */
+// One menu for every export: send to Atlas (via this Mac's backend), or save a file. `spec`:
+// {label, formats?: ["png", "svg"], build: async (fmt) => ({title, filename, mime, text? | blob?, kind, meta})}.
+async function openExport(anchor, spec) {
+  let pop = $("#exportPop");
+  if (pop && !pop.classList.contains("hidden") && pop.dataset.for === spec.label) { pop.classList.add("hidden"); return; }
+  if (!pop) { pop = document.createElement("div"); pop.id = "exportPop"; pop.className = "popover glass export-pop hidden"; document.body.appendChild(pop); pop.onclick = (e) => e.stopPropagation(); }
+  closePopovers();
+  pop.dataset.for = spec.label;
+  let fmt = spec.formats?.[0] || null;
+  const place = () => {
+    const r = anchor.getBoundingClientRect(), w = 320;
+    if (r.right < 90) {                 // a left-edge toolbar (zoom): open beside it, bottoms aligned
+      pop.style.left = `${r.right + 10}px`; pop.style.top = "auto"; pop.style.bottom = `${Math.max(16, innerHeight - r.bottom)}px`;
+      return;
+    }
+    pop.style.left = `${Math.min(Math.max(16, r.left), innerWidth - w - 16)}px`;
+    if (r.top > innerHeight / 2) { pop.style.top = "auto"; pop.style.bottom = `${innerHeight - r.top + 8}px`; }
+    else { pop.style.bottom = "auto"; pop.style.top = `${r.bottom + 8}px`; }
+  };
+  pop.innerHTML = `<div class="pop-title">Export · ${esc(spec.label)}</div>
+    ${spec.formats ? `<div class="ex-fmt">${spec.formats.map((f) => `<button data-f="${f}" class="${f === fmt ? "on" : ""}">${f.toUpperCase()}</button>`).join("")}</div>` : ""}
+    <div class="ex-sec"><div class="ex-h">${icon("external")}<b>Atlas</b></div><div class="ex-atlas muted">Checking Atlas…</div></div>
+    <div class="ex-sec"><button class="btn sm ex-save">${icon("file")}Save file</button></div>
+    <div class="ex-msg"></div>`;
+  hydrateIcons(pop);
+  pop.classList.remove("hidden");
+  place();
+  const msg = (html, cls = "") => { const m = $(".ex-msg", pop); m.className = `ex-msg ${cls}`; m.innerHTML = html; };
+  $$(".ex-fmt button", pop).forEach((b) => b.onclick = () => { fmt = b.dataset.f; $$(".ex-fmt button", pop).forEach((x) => x.classList.toggle("on", x === b)); });
+  const build = async () => { msg(`<span class="shimmer">Preparing…</span>`); return spec.build(fmt); };
+  $(".ex-save", pop).onclick = async () => {
+    try {
+      const d = await build();
+      const blob = d.blob || new Blob([d.text], { type: `${d.mime};charset=utf-8` });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = d.filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      msg(`Saved <b>${esc(d.filename)}</b>. You can drop it into Atlas.`, "ok");
+    } catch (e) { msg(esc(e.message), "err"); }
+  };
+  let st;
+  try { st = await api("/api/atlas/status", { backend: "local" }); } catch (e) { st = { available: false, title: e.message }; }
+  if (pop.dataset.for !== spec.label) return;
+  const box = $(".ex-atlas", pop);
+  if (!st.available) {
+    box.innerHTML = `<div>${esc(st.title || "Atlas isn't available")}</div>${st.hint ? `<div class="ex-hint">${esc(st.hint)}</div>` : ""}`;
+    return;
+  }
+  const last = localStorage.getItem("codeviz.atlasGraph");
+  const graphs = st.graphs || [], pick = graphs.some((g) => g.id === last) ? last : st.default_graph;
+  box.classList.remove("muted");
+  box.innerHTML = `${graphs.length > 1 ? `<select class="ex-graph">${graphs.map((g) => `<option value="${esc(g.id)}"${g.id === pick ? " selected" : ""}${g.readOnly ? " disabled" : ""}>${esc(g.name)}</option>`).join("")}</select>` : ""}
+    <button class="btn sm primary ex-send">Send to Atlas${graphs.length === 1 ? ` · ${esc(graphs[0].name)}` : ""}</button>
+    <div class="ex-hint">It arrives in the graph's Inbox for you to keep or discard.</div>`;
+  $(".ex-send", pop).onclick = async (e) => {
+    const btn = e.currentTarget, graph = $(".ex-graph", pop)?.value || pick;
+    btn.disabled = true;
+    try {
+      const d = await build();
+      const body = { graph, title: d.title, filename: d.filename, mime: d.mime, kind: d.kind, meta: d.meta || {} };
+      if (d.blob) body.base64 = await blobBase64(d.blob); else body.text = d.text;
+      const r = await api("/api/atlas/send", { method: "POST", backend: "local", body });
+      localStorage.setItem("codeviz.atlasGraph", graph);
+      const gname = graphs.find((g) => g.id === (r.graph || graph))?.name || "Atlas";
+      msg(r.duplicate ? `Already in <b>${esc(gname)}</b>.` : `Sent to <b>${esc(gname)}</b>'s Inbox.`, "ok");
+    } catch (err) { msg(`${esc(err.message)}${err.info?.hint ? `<div class="ex-hint">${esc(err.info.hint)}</div>` : ""}`, "err"); }
+    btn.disabled = false;
+  };
+}
+
+function blobBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",", 2)[1] || "");
+    r.onerror = () => reject(new Error("Couldn't read the image"));
+    r.readAsDataURL(blob);
+  });
+}
+
+const exportDoc = (body, backend) => api("/api/export", { method: "POST", backend, body });
+const linkBackend = (b) => (b && b !== "local" ? b : null);
+
+function exportRepoChat(anchor) {
+  if (!state.repo) return;
+  const arch = state.chatArchive, path = arch ? arch.path : panelKey();
+  if (path === null) return;
+  const name = path ? (partById(state.sel)?.name || path) : "whole codebase";
+  const repo = state.repo.id, b = state.backend;
+  openExport(anchor, { label: arch ? `${name} (past conversation)` : `${name} conversation`,
+    build: async () => ({ ...(await exportDoc({ kind: "chat", repo, path, archive: arch?.id || null, link_backend: linkBackend(b) }, b)), kind: "conversation" }) });
+}
+
+function exportCmpChat(anchor) {
+  if (!cmp.rec) return;
+  const cid = cmp.rec.meta.id, b = cmp.backend, aid = cmp.archive;
+  openExport(anchor, { label: `${cmp.rec.repos.map((r) => r.name).join(" vs ")}${aid ? " (past)" : ""}`,
+    build: async () => ({ ...(await exportDoc({ kind: "comparison_chat", cid, archive: aid || null }, b)), kind: "comparison" }) });
+}
+
+function exportWalkthrough(anchor) {
+  const rec = wk.rec;
+  if (!rec || !state.repo) return;
+  const repo = state.repo.id, b = state.backend;
+  openExport(anchor, { label: rec.result.title,
+    build: async () => ({ ...(await exportDoc({ kind: "walkthrough", repo, wid: rec.meta.id, link_backend: linkBackend(b) }, b)), kind: "walkthrough" }) });
+}
+
+// The current level as a model for diagramSvg (geometry from the layout, colours resolved).
+function diagramModel() {
+  const parts = Object.fromEntries((state.level?.result.parts || []).map((p) => [p.id, p]));
+  const nodes = $$("#nodes .node").map((el) => {
+    const id = el.dataset.id, n = state.graph.nodes[id];
+    if (!n) return null;
+    const p = parts[id];
+    return { x: n.x, y: n.y, w: n.width, h: n.height, name: $(".node-name", el)?.textContent || id,
+      color: getComputedStyle(el).getPropertyValue("--c").trim(), ext: el.classList.contains("ext"),
+      tag: $(".ext-tag", el)?.textContent || "", icon: ICON_PATHS[p?.kind] || ICON_PATHS.external };
+  }).filter(Boolean);
+  const edges = $$("#edges path.edge").map((pth) => ({ d: pth.getAttribute("d"), ext: pth.classList.contains("ext") }));
+  const labels = $$("#edgeLabels .elabel").map((el) => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), text: el.textContent }));
+  const where = state.trail.length ? state.trail.map((t) => t.name).join(" › ") : "Overview";
+  const rev = state.level?.meta?.revision?.id || state.repo?.revision?.id;
+  const sub = ["Codeviz", rev ? `revision ${String(rev).slice(0, 10)}` : "", new Date().toISOString().slice(0, 10)].filter(Boolean).join(" · ");
+  return { title: `${state.repo.repo_name} · ${where}`, subtitle: sub, width: state.graph.w, height: state.graph.h, nodes, edges, labels };
+}
+
+function exportDiagram(anchor) {
+  if (!state.repo || !state.level) return;
+  const where = state.trail.length ? state.trail.map((t) => t.name).join(" › ") : "Overview";
+  const repo = state.repo, b = state.backend, model = diagramModel();
+  const base = `${repo.repo_name}-${where}`.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() || "diagram";
+  openExport(anchor, { label: `${repo.repo_name} · ${where} diagram`, formats: ["png", "svg"],
+    build: async (fmt) => {
+      const svg = CodevizExport.diagramSvg(model);
+      const meta = { kind: "diagram", codebases: [{ name: repo.repo_name, revision: model.subtitle.match(/revision (\S+)/)?.[1] || null }],
+        level: state.path, level_names: state.trail.map((t) => t.name), exported_at: Date.now() / 1000, machine: b };
+      if (fmt === "svg") return { title: model.title, filename: `${base}.svg`, mime: "image/svg+xml", text: svg, kind: "diagram", meta };
+      return { title: model.title, filename: `${base}.png`, mime: "image/png", blob: await CodevizExport.svgToPng(svg, 2), kind: "diagram", meta };
+    } });
+}
+
 function closePopovers() { $$(".popover").forEach((p) => p.classList.add("hidden")); }
 
 /* ------------------------------------------------------------ wiring */
 function wire() {
+  wirePanelResize();
   hydrateIcons();
   // pan & zoom: drag the canvas to pan; scroll or pinch to zoom
   let drag = null;
@@ -3482,6 +3720,9 @@ function wire() {
   $("#zoomIn").onclick = () => zoomAt(1.25, innerWidth / 2, innerHeight / 2, true);
   $("#zoomOut").onclick = () => zoomAt(0.8, innerWidth / 2, innerHeight / 2, true);
   $("#zoomFit").onclick = () => fit(true);
+  $("#zoomExport").onclick = (e) => { e.stopPropagation(); exportDiagram(e.currentTarget); };
+  $("#chatExport").onclick = (e) => { e.stopPropagation(); exportRepoChat(e.currentTarget); };
+  $("#cpExport").onclick = (e) => { e.stopPropagation(); exportCmpChat(e.currentTarget); };
   addEventListener("resize", () => fit(false));
 
   // theme
@@ -3565,7 +3806,7 @@ function wire() {
   $("#pClose").onclick = () => closePanel();
   $$(".panel-bar .seg button").forEach((b) => b.onclick = () => { setView(b.dataset.view); writeHash(); });
   $("#chatForm").onsubmit = (e) => { e.preventDefault(); sendChat($("#chatInput").value); };
-  $("#chatInput").addEventListener("input", autosize);
+  $("#chatInput").addEventListener("input", () => autosize());
   $("#chatInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat($("#chatInput").value); }
   });
@@ -3587,6 +3828,7 @@ function wire() {
       open: async (aid) => {
         const rec = await api(`/api/repos/${state.repo.id}/chat/archive?path=${encodeURIComponent(path)}&id=${aid}`);
         const when = rec.meta?.updated_at ? new Date(rec.meta.updated_at * 1000).toLocaleString() : "earlier";
+        state.chatArchive = { path, id: aid };
         showThread($("#msgs"), rec.messages, `Past conversation from ${esc(when)} · read-only`, [
           { label: "Continue this conversation", run: async () => {
             await api(`/api/repos/${state.repo.id}/chat/restore`, { method: "POST", body: { path, id: aid } });

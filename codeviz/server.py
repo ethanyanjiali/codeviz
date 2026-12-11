@@ -14,6 +14,7 @@ import dataclasses
 import os
 import shutil
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Callable
@@ -25,7 +26,8 @@ from pydantic import BaseModel
 
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
-from . import kb, walkthrough
+from . import atlas, export, kb, walkthrough
+from .llm.usage import track as track_usage
 from . import remote_code
 from .explain.repo_tools import TOOL_SPECS, RepoTools
 from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, remote_mode, external_index, snapshot, generate_comparison, needs_import_paths, relation
@@ -67,6 +69,27 @@ class CompareIn(BaseModel):
 class KbToolIn(BaseModel):
     name: str
     args: dict = {}
+
+
+class ExportIn(BaseModel):
+    kind: str                      # "chat" | "comparison_chat" | "walkthrough"
+    repo: str | None = None
+    path: str = ""                 # chat: the part path ("" = whole codebase)
+    archive: str | None = None     # a past conversation's id
+    cid: str | None = None
+    wid: str | None = None
+    link_backend: str | None = None   # adds &backend=<this> to the "Open in Codeviz" link (dev-box codebases)
+
+
+class AtlasSendIn(BaseModel):
+    graph: str | None = None
+    title: str
+    filename: str
+    mime: str
+    text: str | None = None
+    base64: str | None = None      # binary exports (PNG)
+    kind: str = "export"
+    meta: dict = {}
 
 
 class CompareAccessIn(BaseModel):
@@ -200,7 +223,8 @@ def load_level(data: dict) -> Level:
 def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                provider_factory: Callable[[ProviderConfig], Provider] = make_provider,
                plugin_dirs: list[Path] | None = None, settings: AppSettings | None = None,
-               remote: RemoteConfig | None = None, gateway_factory: Callable | None = None) -> FastAPI:
+               remote: RemoteConfig | None = None, gateway_factory: Callable | None = None,
+               atlas_factory: Callable | None = None) -> FastAPI:
     """`remote` switches on remote mode (D-030): token on every request, source roots, approved
     providers only. None = local mode, unchanged."""
     app = FastAPI(title="codeviz")
@@ -618,8 +642,9 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             return hit[1]
         servers = provider_factory(cfg).list_mcp_servers() if "mcp" in supported else None
         ceiling = remote.mcp_servers if remote else None
+        usable = [x for x in servers or [] if x.get("usable", True) and (ceiling is None or x["name"] in ceiling)]
         out = {"supported": "mcp" in supported, "can_limit": can_limit, "listed": servers is not None,
-               "servers": servers or [], "ceiling": ceiling}
+               "servers": servers or [], "ceiling": ceiling, "usable": len(usable)}
         mcp_cache[key] = (time.time(), out)
         return out
 
@@ -828,6 +853,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
         def work(emit):
             provider = provider_factory(cfg)
+            emit, usage = track_usage(emit)          # D-050
             indexes = [store.index(m["repo"]) if m["backend"] == "local" else
                        {"repo_name": m.get("name") or m["repo"], "repo": "", "external": True, "host": m.get("host"),
                         "modules": {}, "stats": {"modules": 0}, "languages": []} for m in members]
@@ -842,12 +868,105 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                                               capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids,
                                               scope=cid)
             used = [k for k, v in agent_caps.items() if v is True]
-            msgs = [*history, {"role": "assistant", "content": reply, **turn,
+            msgs = [*history, {"role": "assistant", "content": reply, **turn, "tools_used": usage.summary(),
                                "model": getattr(provider, "last_model", None) or cfg.model,
                                **({"capabilities": used} if used else {}),
                                **({"access": access} if any(a != "local" for a in access.values()) else {})}]
             return store.save_comparison_chat(cid, msgs, provider_meta(cfg))
         return jobs.submit("chat", "Comparison", work).to_dict()
+
+    # ---- export (D-048): documents built where the conversation lives; Atlas only from this Mac
+    def chain_names(rid: str, path: str) -> list[str]:
+        try:
+            return [p.name for p in resolve_chain(rid, path)]
+        except HTTPException:
+            return [x for x in path.split("/") if x]
+
+    def open_url(rid: str, path: str = "", sel: str = "", backend: str | None = None) -> str | None:
+        src = (store.meta(rid) or {}).get("source") or store.index(rid).get("repo")
+        if not src:
+            return None
+        q = urllib.parse.quote
+        return (f"codeviz://open?source={q(src, safe='')}" + (f"&path={q(path, safe='/')}" if path else "")
+                + (f"&sel={q(sel)}" if sel else "") + (f"&backend={q(backend)}" if backend else ""))
+
+    def repo_info(rid: str) -> tuple[dict, str | None]:
+        info = export.codebase_info(store.meta(rid) or {}, store.index(rid))
+        return info, export.source_link_base(info.get("source"), info.get("revision"))
+
+    @app.post("/api/export")
+    def make_export(body: ExportIn):
+        """A conversation or walkthrough as a Markdown document ({title, filename, mime, text, meta})."""
+        if body.kind == "chat":
+            need_repo(body.repo)
+            rec = (store.get_archived_chat(body.repo, body.path, body.archive) if body.archive
+                   else store.get_chat(body.repo, body.path))
+            if not rec or not rec.get("messages"):
+                raise HTTPException(404, "That conversation is empty")
+            info, base = repo_info(body.repo)
+            names = chain_names(body.repo, body.path)
+            title = f"{info['name']}: {' › '.join(names)}" if names else f"{info['name']}: whole codebase"
+            level, _, sel = body.path.rpartition("/")
+            return export.conversation(title, [f"Conversation about {' › '.join(names) or 'the whole codebase'}"],
+                                       rec["messages"], [info], "conversation", {None: base},
+                                       open_url(body.repo, level, sel, body.link_backend) if names
+                                       else open_url(body.repo, backend=body.link_backend))
+        if body.kind == "comparison_chat":
+            rec = need_comparison(body.cid)
+            chat = (store.get_archived_comparison_chat(body.cid, body.archive) if body.archive
+                    else store.get_comparison_chat(body.cid))
+            if not chat or not chat.get("messages"):
+                raise HTTPException(404, "That conversation is empty")
+            members = cmp_members(rec)
+            keys = cmp_keys(members)
+            infos, bases = [], {}
+            for k, m in zip(keys, members, strict=False):
+                if m["backend"] == "local" and store.has_repo(m["repo"]):
+                    info, base = repo_info(m["repo"])
+                else:
+                    info, base = {"name": m.get("name") or m["repo"], "source": None, "revision": None,
+                                  "host": m.get("host")}, None
+                infos.append({**info, "key": k})
+                bases[k] = base
+            title = "Comparison: " + " vs ".join(i["name"] for i in infos)
+            return export.conversation(title, [rec["result"].get("headline", "")], chat["messages"], infos,
+                                       "comparison", bases, None, {"comparison": body.cid})
+        if body.kind == "walkthrough":
+            need_walk(body.repo, body.wid)
+            rec = store.get_walkthrough(body.repo, body.wid)
+            lvl = store.get_level(body.repo, rec["meta"].get("level_path", ""))
+            names = {p["id"]: p["name"] for p in (lvl["result"]["parts"] if lvl else [])}
+            info, base = repo_info(body.repo)
+            wt = rec["result"]
+            return export.walkthrough_doc(f"{info['name']}: {wt['title']}", walkthrough.markdown(wt, names), info, base,
+                                          open_url(body.repo, backend=body.link_backend), {"walkthrough": body.wid})
+        raise HTTPException(400, "Unknown export kind")
+
+    def atlas_client():
+        if remote:                     # a dev box's backend never talks to the Mac's Atlas
+            raise HTTPException(404, "Atlas export runs on your Mac")
+        return atlas_factory() if atlas_factory else atlas.AtlasClient()
+
+    @app.get("/api/atlas/status")
+    def atlas_status():
+        try:
+            return atlas_client().status()
+        except atlas.AtlasError as e:
+            return {"available": False, **e.to_dict()}
+
+    @app.post("/api/atlas/send")
+    def atlas_send(body: AtlasSendIn):
+        item = body.model_dump()
+        if body.base64 is not None:
+            import base64 as b64
+            try:
+                item["data"] = b64.b64decode(body.base64, validate=True)
+            except ValueError:
+                raise HTTPException(400, "Bad image data") from None
+        try:
+            return {"ok": True, **atlas_client().send(item)}
+        except atlas.AtlasError as e:
+            raise UserError(e.title, e.hint, kind=f"atlas_{e.kind}") from None
 
     # ---- walkthroughs (D-040)
     def walk_level(rid: str, path: str, cfg: ProviderConfig | None, emit) -> tuple[Level, list[Part]]:
@@ -1247,6 +1366,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
 
         def work(emit):
             provider = provider_factory(cfg)
+            emit, usage = track_usage(emit)          # what the turn actually used (D-050)
             reply = chat_turn(provider, store.index(rid), chain,
                               [{"role": m["role"], "content": (f"<context>\n{m['context']}\n</context>\n\n" if m.get("context") else "")
                                 + m["content"]} for m in history], emit,
@@ -1261,7 +1381,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             rev = (store.index(rid).get("revision") or {}).get("id")
             lvl = store.get_level(rid, body.path.rpartition("/")[0] if body.path else (body.view or ""))
             msgs = [*history, {"role": "assistant", "content": reply, "model": model,
-                               **({"capabilities": used} if used else {}),
+                               **({"capabilities": used} if used else {}),   # what was switched on
+                               "tools_used": usage.summary(),               # what actually ran
                                # what the answer was about (D-037): code revision + diagram version
                                **({"revision": rev} if rev else {}),
                                **({"level_at": lvl["meta"].get("created_at")} if lvl else {})}]

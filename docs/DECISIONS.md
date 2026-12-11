@@ -6,6 +6,60 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-050 · 2026-12-10 · Answers say which tools actually ran; warn when MCP has nothing to use
+
+**Problem:** under each answer, "used web · mcp" listed the capabilities that were *switched on*,
+not what ran. A user with MCP on saw "mcp" although no MCP server was available, and asked why the
+chat couldn't read Google Docs or internal docs. Checked on their Mac: Claude Code's only MCP
+entry is a claude.ai connector, and connectors don't load in headless `claude -p` runs at all
+(also without Codeviz's flags); WebFetch has no logins, so private docs are out of reach.
+
+**Decision:**
+- `codeviz/llm/usage.py` classifies the `[n] tool(...)` progress lines every provider emits (web,
+  MCP per server, shell; Codeviz's own dev-box reader excluded); chat answers (codebase/component
+  and comparison) store `tools_used` = {web, mcp: {server: n}, shell}. The label says "used the web
+  (2×) · gdrive via MCP"; nothing when only the code was read. Older answers say "… were on".
+  Codex web searches are now reported as progress (`web_search` items).
+- `parse_claude_mcp_list` marks `claude.ai …` connectors `usable: false`; `/api/mcp-servers`
+  returns `usable` (count within the connection's allow list). Both chats show a dismissible note
+  above the input when MCP is on and `usable == 0`, with how to add servers (Claude Code: `claude
+  mcp add --scope user …`; Codex: `~/.codex/config.toml`).
+
+## D-049 · 2026-12-10 · Chat panels: reading while answers stream, growing input, resizable width
+
+- **Scrolling:** progress lines no longer force the conversation to the bottom. `waitJob(..., scrollBox)`
+  wraps progress updates in `keepBottom(box, update)`: it follows new lines only if the reader was
+  already at the bottom. Both chats (component/codebase and comparison).
+- **Input:** both chat inputs grow with the text up to 40% of their panel (at least 120px), then
+  scroll; they reset after sending.
+- **Width:** the component/codebase panel and the comparison panel share one width (`--panel-w`),
+  dragged from a handle on their left edge, clamped to 360px … 50% of the window, saved per browser,
+  double-click to reset (440px). The diagram's fit area follows it.
+
+## D-048 · 2026-12-10 · Export conversations, walkthroughs and diagrams — to Atlas or a file
+
+**Want:** send a conversation (codebase, component, past, comparison), a walkthrough, or the
+current diagram (PNG/SVG) to Atlas, the user's knowledge app, for project and planning work.
+
+**Decision:**
+- **Documents** (`codeviz/export.py`, pure): Markdown with a provenance header (codebases @
+  revision, date, models, "Open in Codeviz" `codeviz://` link) and the Q&A. Citations become links
+  to the exact lines on GitHub/GitLab/Bitbucket when the codebase's source and revision are known;
+  symbols (`Scheduler.run`) and fenced code stay as they are. Built by `POST /api/export` on the
+  machine that holds the conversation (so dev-box chats export too).
+- **Diagrams** (`web/diagram-export.js`, pure `diagramSvg(model)` + browser `svgToPng`): a
+  standalone light-theme SVG rebuilt from the laid-out level (cards, icons, edges, all edge labels,
+  title + revision), not a DOM screenshot; PNG at 2×. Tests: `web/test/` (run by desktop `npm test`).
+- **Destinations:** one Export menu: *Send to Atlas* (graph picker, remembers the last one) and
+  *Save file*. Atlas is reached only by this Mac's backend (`codeviz/atlas.py`, `/api/atlas/status`,
+  `/api/atlas/send`); a dev-box backend refuses (404).
+- **Atlas side:** Atlas had no way for another app to hand it content (its upload API is bound to
+  its own window; its Inbox takes links only). Codeviz implements a proposed *local app intake*
+  contract (docs/integrations/EXPORT.md): discovery file + token, `GET /v1/health` (graphs),
+  `POST /v1/items` → a draft in that graph's Inbox for Keep/Discard. Items carry an idempotency key
+  (content + kind + source link) so a double send doesn't duplicate. Until Atlas ships it, *Send to
+  Atlas* explains why and *Save file* works (drop the file into Atlas).
+
 ## D-047 · 2026-12-10 · The conversation history menu lists every comparison conversation
 
 Before, the history (Recent conversations) menu showed a comparison's chat only when the comparison
