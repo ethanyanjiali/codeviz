@@ -669,7 +669,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     def list_comparisons():
         out = []
         for c in store.list_comparisons():
-            out.append({**c, "names": [store.index(r)["repo_name"] if store.has_repo(r) else r for r in c["repos"]]})
+            members = c.get("members") or [{"backend": "local", "repo": r} for r in c["repos"]]
+            out.append({**c, "names": [m.get("name") or m["repo"] if m["backend"] != "local" else
+                                       (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
+                                       for m in members]})
         return out
 
     @app.post("/api/comparisons")

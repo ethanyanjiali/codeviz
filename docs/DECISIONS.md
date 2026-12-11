@@ -6,6 +6,15 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-047 · 2026-12-10 · The conversation history menu lists every comparison conversation
+
+Before, the history (Recent conversations) menu showed a comparison's chat only when the comparison
+included the open codebase, and nothing at all with no codebase open. Now it has two sections: the
+open codebase's conversations, and **Comparisons**: every comparison with a conversation on every
+connected machine, the ones that include the open codebase first (marked), then newest first.
+"Includes the open codebase" matches machine + repo id (a member with backend "local" lives on the
+comparison's own machine). `GET /api/comparisons` now names dev-box members by their saved name.
+
 ## D-046 · 2026-12-10 · Job polling stays on the job's machine; comparison chat recovers saved replies
 
 **Bug (0.10.3):** comparison chat showed "The backend restarted, so this job stopped" although the
