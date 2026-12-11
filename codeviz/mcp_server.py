@@ -11,6 +11,11 @@ Where it gets answers, in order:
 2. The desktop app's local backend (`url` in the discovery file): this Mac's codebases.
 3. Neither running: start a headless local backend for this session (this Mac's codebases).
 
+Scoped mode (D-043): with `CODEVIZ_MCP_SCOPE={"<key>": "<machine>/<repo id>", ...}` it offers only
+list_dir / read_file / search / find_symbol (same semantics as the in-app RepoTools), for those
+codebases only, addressed by key, through the gateway. Codeviz starts it this way for a CLI agent
+(Claude Code, Codex) chatting about a comparison that includes a dev-box codebase.
+
 Protocol: JSON-RPC 2.0 over newline-delimited stdio (MCP `initialize`, `tools/list`,
 `tools/call`, `ping`). Standard library only.
 """
@@ -283,6 +288,48 @@ def _wait_answer(c: Client, ref: str, wait_s: float) -> str:
         time.sleep(1.5)
 
 
+# ------------------------------------------------------------------ scoped mode (D-043)
+
+def scope() -> dict[str, str] | None:
+    raw = os.environ.get("CODEVIZ_MCP_SCOPE")
+    if not raw:
+        return None
+    try:
+        sc = json.loads(raw)
+        return {str(k): str(v) for k, v in sc.items()} if isinstance(sc, dict) else None
+    except ValueError:
+        return None
+
+
+def scoped_tools(sc: dict[str, str]) -> list[dict]:
+    import copy
+    from .explain.repo_tools import TOOL_SPECS
+    out = []
+    for spec in TOOL_SPECS:
+        s = copy.deepcopy(spec)
+        props = s["parameters"]["properties"]
+        props["codebase"] = {"type": "string", "enum": list(sc), "description": "which codebase (key)"}
+        out.append({"name": s["name"], "description": s["description"] + " `codebase` picks the codebase.",
+                    "inputSchema": {**s["parameters"], "required": ["codebase", *s["parameters"]["required"]]}})
+    return out
+
+
+def run_scoped(c: Client, sc: dict[str, str], name: str, args: dict) -> str:
+    from .remote_code import TOOL_NAMES, RemoteRepoTools
+    key = args.get("codebase")
+    if key not in sc:
+        raise ToolError(f"Unknown codebase {key!r}; use one of {', '.join(sc)}")
+    if name not in TOOL_NAMES:
+        raise ToolError(f"Unknown tool: {name}")
+    if not c.gateway:
+        raise ToolError("The Codeviz desktop app isn't running, so this codebase can't be reached.")
+    machine, rid = c.split(sc[key])
+    try:
+        return RemoteRepoTools(c, machine, rid).run(name, {k: v for k, v in args.items() if k != "codebase"})
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+
+
 # ------------------------------------------------------------------ JSON-RPC loop
 
 def handle(c_factory, msg: dict, state: dict) -> dict | None:
@@ -299,14 +346,21 @@ def handle(c_factory, msg: dict, state: dict) -> dict | None:
                             "questions (slow, reads the code) and search_code / read_code / find_symbol for exact lookups."}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sc = scope()
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": scoped_tools(sc) if sc else TOOLS}}
     if method == "tools/call":
         p = msg.get("params") or {}
         try:
             if "client" not in state:
-                state["client"] = c_factory()
-            text = run_tool(state["client"], p.get("name", ""), p.get("arguments") or {})
+                if sc and c_factory is Client.connect:      # scoped: the gateway or nothing (no headless start)
+                    from .remote_code import gateway
+                    state["client"] = gateway() or Client("http://127.0.0.1:9")
+                else:
+                    state["client"] = c_factory()
+            args = p.get("arguments") or {}
+            text = run_scoped(state["client"], sc, p.get("name", ""), args) if sc else \
+                run_tool(state["client"], p.get("name", ""), args)
             return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}}
         except (ToolError, KeyError) as e:
             what = f"Missing argument {e}" if isinstance(e, KeyError) else str(e)

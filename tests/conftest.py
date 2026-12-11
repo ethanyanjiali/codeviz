@@ -107,3 +107,9 @@ def canned() -> dict:
             "external_links": [],
         }
     }
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gateway(tmp_path, monkeypatch):
+    """Never reach the desktop app's real agent gateway from tests (D-043)."""
+    monkeypatch.setenv("CODEVIZ_DISCOVERY", str(tmp_path / "no-discovery.json"))

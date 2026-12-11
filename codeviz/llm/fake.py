@@ -35,7 +35,8 @@ class FakeProvider(Provider):
         self.calls.append({"op": "chat", "system": system, "history": list(history),
                            "tools": [t["name"] for t in tools], "workdir": workdir,
                            "tools_params": {t["name"]: list(t["parameters"]["properties"]) for t in tools},
-                           "capabilities": capabilities, "extra_dirs": extra_dirs})
+                           "capabilities": capabilities, "extra_dirs": extra_dirs,
+                           "specs": {t["name"]: t["parameters"] for t in tools}})
         for name, args in self.tool_script:
             emit(f"fake: {name}")
             self.tool_outputs.append(run_tool(name, args))

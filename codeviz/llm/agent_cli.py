@@ -53,6 +53,7 @@ class CLIResult:
 
 class AgentCLIProvider(Provider):
     NAME = "agent CLI"          # shown in progress + errors
+    remote_code: str | None = None   # D-043: only CLIs that can be handed an MCP server ("mcp")
     BINARY = ""                 # executable looked up on PATH (override with extra.binary)
     MODELS = ["default"]
     native_schema = True        # CLI can enforce a JSON schema on the final answer
@@ -104,9 +105,11 @@ class AgentCLIProvider(Provider):
             except (ValueError, json.JSONDecodeError) as e2:
                 raise ProviderError(f"{self.NAME} did not return valid JSON: {e2}") from e2
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None,
+             remote_mcp=None):
         if not workdir:
             raise ProviderError(f"{self.NAME} provider needs the repository directory (workdir).")
+        self._remote_mcp = remote_mcp if self.remote_code == "mcp" else None   # D-043, see command()
         c = caps(capabilities)
         extras = [x for x, on in (("search the web", c["web"]), ("use your MCP tools (e.g. internal docs)", c["mcp"]),
                                   ("run shell commands (cd into the repository first)", c["shell"])) if on]
@@ -119,6 +122,7 @@ class AgentCLIProvider(Provider):
             res = self._exec(transcript(history), system + note, None, workdir, emit, c)
         finally:
             self._extra_dirs = []
+            self._remote_mcp = None
         return res.text.strip()
 
     # ------------------------------------------------------------ shared machinery
@@ -211,6 +215,7 @@ class CodexProvider(AgentCLIProvider):
     """`codex exec --json -s read-only`: prompt on stdin, schema via --output-schema <file>.
     Billed to the ChatGPT plan (or API key) Codex is logged in with."""
     NAME, BINARY = "Codex", "codex"
+    remote_code = "mcp"
 
     def list_mcp_servers(self) -> list[dict] | None:
         """`codex mcp list --json` (configured servers; no health check)."""
@@ -247,6 +252,13 @@ class CodexProvider(AgentCLIProvider):
             for n in names or []:
                 if n not in allow:
                     argv += ["-c", f"mcp_servers.{_toml_key(n)}.enabled=false"]
+        if rm := getattr(self, "_remote_mcp", None):       # code on other machines, via the gateway (D-043)
+            k = f"mcp_servers.{_toml_key(rm['name'])}"
+            env = ", ".join(f"{_toml_key(n)} = {json.dumps(v)}" for n, v in rm["env"].items())
+            # Headless exec can't answer approval prompts: pre-approve this server's tools. It is ours,
+            # read-only, and limited to the codebases in this chat.
+            argv += ["-c", f"{k}.command={json.dumps(rm['command'])}", "-c", f"{k}.args={json.dumps(rm['args'])}",
+                     "-c", f"{k}.env={{{env}}}", "-c", f'{k}.default_tools_approval_mode="approve"']
         if self.cfg.effort:
             argv += ["-c", f"model_reasoning_effort={self.cfg.effort}"]
         files = {}
@@ -265,6 +277,9 @@ class CodexProvider(AgentCLIProvider):
             elif t == "item.started" and item.get("type") == "command_execution":
                 n += 1
                 emit(f"[{n}] shell({_short(item.get('command', ''), workdir)})")
+            elif t == "item.started" and item.get("type") == "mcp_tool_call":
+                n += 1
+                emit(f"[{n}] {item.get('server', 'mcp')}.{item.get('tool', '?')}({_short(item.get('arguments') or {}, workdir)})")
             elif t == "item.completed" and item.get("type") == "agent_message":
                 res.text = item.get("text", "")
             elif t in ("turn.failed", "error"):

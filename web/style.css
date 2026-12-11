@@ -968,3 +968,10 @@ body.walking #levelMeta { display: none !important; }
 /* ---------- walkthrough panel on the left (D-040d): coexists with the component panel / chat ---------- */
 .walk-panel { left: 16px; right: auto; }
 body.walking .zoom { left: calc(16px + 460px + 16px); }
+
+/* comparison chat: which codebases an answer read in source (D-043) */
+.msg-access { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.msg-access .acc { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-2); }
+.msg-access .acc.ok::before { content: "✓ "; color: var(--ok, #2f9e6b); }
+.msg-access .acc.gap { border-color: color-mix(in srgb, #d97706 45%, transparent); }
+.msg-access .acc.gap::before { content: "! "; color: #d97706; font-weight: 600; }

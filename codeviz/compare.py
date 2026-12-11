@@ -429,11 +429,13 @@ def codebase_keys(indexes: list[dict]) -> list[str]:
 class MultiRepoTools:
     """RepoTools over several codebases; every tool takes a `codebase` argument (a key)."""
 
-    def __init__(self, indexes: list[dict], keys: list[str], shell: bool = False):
-        # Codebases on another machine (snapshots) have no readable files here (D-035).
+    def __init__(self, indexes: list[dict], keys: list[str], shell: bool = False, remote: dict | None = None):
+        # Codebases on another machine have no files here (D-035); `remote` gives tools for those
+        # reachable through the agent gateway (D-043: RemoteRepoTools, read-only, no shell).
         pairs = [(k, ix) for k, ix in zip(keys, indexes, strict=False) if not ix.get("external")]
         self.tools = {k: RepoTools(ix, shell=shell) for k, ix in pairs}
-        self.keys = [k for k, _ in pairs]
+        self.tools.update(remote or {})
+        self.keys = [k for k in keys if k in self.tools]
 
     def specs(self, shell: bool = False) -> list[dict]:
         out = []
@@ -449,17 +451,25 @@ class MultiRepoTools:
         key = args.get("codebase")
         if key not in self.tools:
             raise ValueError(f"Unknown codebase {key!r}; use one of {', '.join(self.keys)}")
+        if name == "run_command" and not isinstance(self.tools[key], RepoTools):
+            raise ValueError(f"Shell commands only run on this machine's codebases, not {key}")
         return self.tools[key].run(name, {k: v for k, v in args.items() if k != "codebase"})
 
 
 COMPARE_CHAT_SYSTEM = """You are a senior engineer comparing 2-3 codebases with the user, in a conversation:
 how their architectures line up, why they differ, the design choices and tradeoffs, and (for a fork
-or out-of-tree extension) what it changes or hooks into. You can read every compared codebase: read
-the relevant code in each before answering how something works, and never guess.
+or out-of-tree extension) what it changes or hooks into.
 
-Answer in concise markdown: lead with the comparison and the reasoning, then specifics. When you
-name code, tag it with the codebase key and use paths relative to that codebase, e.g.
-`{example}:path/to/file.py:120` or `{example}:ClassName.method`, so the user can open it. Say so when
+Ground answers in source (D-043). The matrix below is a map, not the evidence: use it to decide
+where to look, then search and read the relevant code in EACH codebase you can read before
+answering how something works or differs, especially for behaviour the matrix doesn't cover. Never
+guess an implementation.
+
+Answer in concise markdown: lead with the comparison and the reasoning, then specifics. Cite every
+claim about an implementation with the codebase key and a path relative to that codebase, e.g.
+`{example}:path/to/file.py:120` or `{example}:ClassName.method`, so the user can open it.
+If a codebase can't be read (see "Codebases"), name it, say why, and mark which of your claims about
+it rest only on the matrix or its summary, under a short "Not verified in source" note. Say so when
 you're unsure."""
 
 
@@ -481,6 +491,9 @@ def _row_text(row: CompareRow | None, keys: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+REMOTE_MCP_LABEL = "codeviz_remote"
+
+
 def _accepts(fn, name: str) -> bool:
     try:
         return name in inspect.signature(fn).parameters
@@ -488,23 +501,59 @@ def _accepts(fn, name: str) -> bool:
         return False
 
 
+def access_of(indexes: list[dict], keys: list[str], remote: dict, missing: dict) -> dict[str, str]:
+    """How the chat reads each codebase: "local", "remote" (through the gateway) or "unavailable: why"."""
+    out = {}
+    for k, ix in zip(keys, indexes, strict=False):
+        out[k] = ("remote" if k in remote else f"unavailable: {missing.get(k) or 'its code is on another machine'}") \
+            if ix.get("external") else "local"
+    return out
+
+
 def compare_chat_turn(provider: Provider, indexes: list[dict], comp: Comparison, rel: dict, row_id: str | None,
-                      history: list[dict], emit=print, capabilities: dict | None = None) -> str:
+                      history: list[dict], emit=print, capabilities: dict | None = None,
+                      remote: dict | None = None, missing: dict | None = None,
+                      remote_ids: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
+    """One chat turn. `remote` = {key: RemoteRepoTools} for dev-box codebases reachable now,
+    `missing` = {key: why not}, `remote_ids` = {key: "<machine>/<repo id>"} (for a CLI agent's
+    scoped MCP server). Returns (reply, access per key)."""
     c = capabilities or {}
+    remote, missing = remote or {}, missing or {}
     keys = codebase_keys(indexes)
     by_label = dict(zip(LABELS, keys, strict=False))
-    tools = MultiRepoTools(indexes, keys, shell=bool(c.get("shell")))
+    mode = getattr(provider, "remote_code", "tools")
+    if mode == "mcp" and not _accepts(provider.chat, "remote_mcp"):
+        mode = None
+    if remote and mode is None:
+        missing = {**missing, **{k: "the selected model provider can't use Codeviz's remote code tools" for k in remote}}
+        remote = {}
+    access = access_of(indexes, keys, remote, missing)
+    tools = MultiRepoTools(indexes, keys, shell=bool(c.get("shell")), remote=remote if mode == "tools" else None)
     row = next((r for r in comp.rows if r.id == row_id), None)
-    where = "\n".join(
-        f"- {k} = {ix['repo_name']} (codebase {lab}) "
-        + (f"on {ix['host']}: only its summary is available here — its code can't be read from this "
-           f"machine, so say so when a question needs its code" if ix.get("external") else f"at {ix['repo']}")
-        for lab, k, ix in zip(LABELS, keys, indexes, strict=False))
+    tool_word = "the tools above" if mode == "tools" else f"the {REMOTE_MCP_LABEL} MCP tools"
+
+    def line(lab, k, ix):
+        head = f"- {k} = {ix['repo_name']} (codebase {lab}) "
+        if not ix.get("external"):
+            return head + f"at {ix['repo']} (readable here)"
+        if access[k] == "remote":
+            return head + f"on {ix['host']}: readable through {tool_word} with codebase=\"{k}\" (read-only)"
+        return head + f"on {ix['host']}: CAN'T be read now ({access[k].removeprefix('unavailable: ')}); only its summary and the matrix"
+    where = "\n".join(line(lab, k, ix) for lab, k, ix in zip(LABELS, keys, indexes, strict=False))
     context = (f"## Codebases\n{where}\nRelation: {rel.get('mode', 'independent')}; "
                f"{keys[0]} is the base.\n\n{_matrix_text(comp, by_label)}\n\n{_row_text(row, by_label)}")
     system = COMPARE_CHAT_SYSTEM.replace("{example}", keys[-1]) + _caps_note(c) + "\n\n" + context
     local = [ix["repo"] for ix in indexes if not ix.get("external")]
     extra = {"extra_dirs": local[1:]} if _accepts(provider.chat, "extra_dirs") and len(local) > 1 else {}
+    if mode == "mcp" and remote:
+        from .remote_code import scoped_mcp
+        extra["remote_mcp"] = scoped_mcp({k: (remote_ids or {})[k] for k in remote})
     emit(f"Comparing {' · '.join(keys)}…")
-    return provider.chat(system, history, tools.specs(bool(c.get("shell"))) if tools.keys else [], tools.run, emit,
-                         workdir=local[0] if local else None, capabilities=c, **extra)
+    for k, a in access.items():
+        if a == "remote":
+            emit(f"{k}: reading its code on the dev box through the connection")
+        elif a.startswith("unavailable"):
+            emit(f"{k}: {a}")
+    reply = provider.chat(system, history, tools.specs(bool(c.get("shell"))) if tools.keys else [], tools.run, emit,
+                          workdir=local[0] if local else None, capabilities=c, **extra)
+    return reply, access

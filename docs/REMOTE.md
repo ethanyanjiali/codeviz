@@ -68,6 +68,15 @@ secrets). One connection per host.
 Deep links name the machine: `codeviz://open?source=<folder on the box>&backend=<host>` (or
 `--backend <host>`); the app connects first if needed.
 
+## Comparison chat reads the box's code
+
+A comparison made on your Mac can include codebases on a box. The matrix is built from the box's
+saved diagram (a snapshot). When you ask the comparison chat a question, though, it reads the box's
+real code through the connection, if the box is **connected** and **"Let tools on this Mac query
+this box"** is on for it (Settings → Connections). Each answer shows which codebases it read in
+source. If the box is offline or not shared, the answer names it and marks what it couldn't verify.
+This works with API providers, Claude Code and Codex (D-043).
+
 ## Comparing with code from your Mac
 
 Comparisons (D-034) run where the code is, so every compared codebase must be on the box. If one

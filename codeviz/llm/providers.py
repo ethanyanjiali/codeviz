@@ -209,6 +209,11 @@ class ProviderError(RuntimeError):
 # ---------------------------------------------------------------- base
 
 class Provider:
+    # How chat can use extra tools for code on another machine (D-043): "tools" = it runs the tool
+    # specs passed to chat() (API providers); "mcp" = a CLI agent; chat() takes `remote_mcp`
+    # (a stdio MCP server spec) and loads it; None = neither.
+    remote_code: str | None = "tools"
+
     def __init__(self, cfg: ProviderConfig):
         self.cfg = cfg
         self.last_model: str | None = None   # model id the last response came from (shown in the UI)

@@ -62,7 +62,7 @@ def test_cross_machine_comparison_runs_here_from_a_snapshot(tmp_path, mini_repo,
     cid = rec["meta"]["id"]
     wait(mac, mac.post(f"/api/comparisons/{cid}/chat", json={"provider": prov, "message": "q"}).json())
     call = fake.calls[-1]
-    assert "only its summary is available here" in call["system"]
+    assert "CAN'T be read now" in call["system"] and "desktop app isn't running" in call["system"]   # D-043
     assert call["extra_dirs"] is None and call["workdir"] == str(mini_repo.resolve()) or call["workdir"] == str(mini_repo)
     # a box member without a diagram is refused up front
     bad = {**body, "members": [{**body["members"][0], "snapshot": {**snap, "level": None}}], "refresh": True}
