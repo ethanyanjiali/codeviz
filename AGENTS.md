@@ -113,7 +113,8 @@ v0.10.3 published 2026-12-10: D-044 comparison source access (access banner + pe
 grants in `desktop/grants.js`, `/v1/access`, `X-Codeviz-Grant`, what-actually-ran tags); D-045 safe in-app updates
 (staged, verified swap; never deletes the live app; `update-status.json`).
 v0.10.4 published 2026-12-10: D-046 `waitJob` pins the job's backend; comparison chat turn ids + recovery of saved replies.
-Next releases: patch bumps (0.10.4…).
+v0.10.5 published 2026-12-10: D-047 history menu lists every comparison conversation (own section).
+Next releases: patch bumps (0.10.6…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

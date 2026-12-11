@@ -3378,26 +3378,36 @@ function placeUnder(pop, btn) {
 
 async function renderRecent() {
   const box = $("#recentList");
-  if (!state.repo) { box.innerHTML = `<div class="muted pad">Open a codebase first.</div>`; return; }
   box.innerHTML = `<div class="muted pad">Loading…</div>`;
-  let chats, comps = [];
-  try { chats = await api(`/api/repos/${state.repo.id}/chats`); }
-  catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
-  for (const b of [...new Set([state.backend, "local"])]) {
-    try { comps.push(...(await api("/api/comparisons", { backend: b })).filter((c) => c.chat_count && c.repos.includes(state.repo.id)).map((c) => ({ ...c, backend: b }))); }
-    catch { /* none */ }
+  const repo = state.repo, rb = state.backend;
+  let chats = [];
+  if (repo) {
+    try { chats = await api(`/api/repos/${repo.id}/chats`); }
+    catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
   }
+  // Every comparison conversation on every connected machine (D-047); the ones that include the
+  // open codebase first, then newest first.
+  const machines = state.backends.length ? state.backends.filter((b) => b.state === "connected").map((b) => b.id) : ["local"];
+  const comps = (await Promise.all([...new Set(["local", ...machines])].map(async (b) => {
+    try { return (await api("/api/comparisons", { backend: b })).filter((c) => c.chat_count).map((c) => ({ ...c, backend: b })); }
+    catch { return []; }
+  }))).flat();
+  const hasOpen = (c) => !!repo && (c.members || c.repos.map((r) => ({ backend: "local", repo: r })))
+    .some((m) => m.repo === repo.id && (m.backend === "local" ? c.backend : m.backend) === rb);
+  comps.forEach((c) => { c.here = hasOpen(c); });
+  comps.sort((a, b) => (b.here - a.here) || ((b.chat_updated_at || 0) - (a.chat_updated_at || 0)));
+  if (!chats.length && !comps.length) {
+    box.innerHTML = `<div class="muted pad">No conversations yet. ${repo ? "Select a part and open <b>Chat</b>, or use <b>Ask</b>." : "Open a codebase to start one."}</div>`;
+    return;
+  }
+  const multi = state.backends.length > 1;
   const compHtml = comps.map((c) => `<button class="recent-item" data-cmp="${esc(c.id)}" data-cb="${esc(c.backend)}">
       <span class="ri-top"><i class="ic" data-ic="compare"></i><span class="ri-title">${esc(c.names.join(" vs "))}</span>
         <span class="cl-meta">${ago(c.chat_updated_at)}</span></span>
       <span class="ri-q">${esc(c.last_user)}</span>
-      <span class="ri-meta">comparison · ${c.chat_count} question${c.chat_count === 1 ? "" : "s"}</span></button>`).join("");
-  if (!chats.length && !comps.length) {
-    box.innerHTML = `<div class="muted pad">No conversations yet. Select a part and open <b>Chat</b>, or use <b>Ask</b>.</div>`;
-    return;
-  }
+      <span class="ri-meta">${c.chat_count} question${c.chat_count === 1 ? "" : "s"}${c.here ? " · includes this codebase" : ""}${multi && c.backend !== "local" ? ` · on ${esc(bLabel(c.backend))}` : ""}</span></button>`).join("");
   const here = state.repoPanel ? "" : (state.sel ? partPath(state.sel) : null);
-  box.innerHTML = compHtml + chats.map((c, i) => {
+  const chatHtml = chats.map((c, i) => {
     const title = c.names.length ? c.names.join(" › ") : "Whole codebase";
     const sub = !c.names.length && c.view_names.length ? `asked while viewing ${c.view_names.join(" › ")}` : "";
     return `<button class="recent-item${c.path === here ? " on" : ""}" data-i="${i}">
@@ -3406,6 +3416,8 @@ async function renderRecent() {
       <span class="ri-q">${esc(c.last_user)}</span>
       <span class="ri-meta">${c.count} question${c.count === 1 ? "" : "s"}${sub ? ` · ${esc(sub)}` : ""}${c.missing ? " · this part is no longer in the diagram" : ""}</span></button>`;
   }).join("");
+  const sec = (title, html) => (html ? `<div class="recent-sec">${esc(title)}</div>${html}` : "");
+  box.innerHTML = sec(repo ? repo.repo_name : "This codebase", chatHtml) + sec("Comparisons", compHtml);
   hydrateIcons(box);
   $$(".recent-item[data-i]", box).forEach((b) => b.onclick = () => goToChat(chats[+b.dataset.i]));
   $$(".recent-item[data-cmp]", box).forEach((b) => b.onclick = () => { closePopovers(); openComparisonById(b.dataset.cmp, { view: "chat" }, b.dataset.cb); });

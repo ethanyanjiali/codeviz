@@ -353,3 +353,12 @@ def test_comparison_chat_saves_the_turn_id_on_both_messages(tmp_path, mini_repo,
     assert all("turn" not in str(h) for c in fake.calls if c.get("op") == "chat" for h in c.get("history", []))
     wait(mac, mac.post(f"/api/comparisons/{cid}/chat", json={"provider": prov, "message": "old client"}).json())
     assert "turn" not in mac.get(f"/api/comparisons/{cid}/chat").json()["messages"][-1]      # optional field
+
+
+def test_comparison_list_names_dev_box_codebases(tmp_path, mini_repo, canned, monkeypatch):
+    """D-047: the history menu lists comparison chats by name, including dev-box members."""
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, reply="ok")
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake, lambda b: None)
+    _ask(mac, rec, prov)
+    c = mac.get("/api/comparisons").json()[0]
+    assert c["names"] == ["mini", "ext"] and c["chat_count"] == 1 and c["members"][1]["backend"] == "devbox"

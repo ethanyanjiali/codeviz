@@ -608,6 +608,8 @@ body.browse-only #askBtn { display: none; }
 /* Recent conversations */
 .recent-pop { width: 380px; }
 .recent-list { display: flex; flex-direction: column; gap: 2px; max-height: 420px; overflow: auto; }
+.recent-sec { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-3); padding: 10px 12px 4px; }
+.recent-sec:first-child { padding-top: 4px; }
 .recent-item { display: flex; flex-direction: column; gap: 3px; text-align: left; border: 0; background: none; color: inherit;
   font: inherit; padding: 9px 10px; border-radius: 10px; cursor: pointer; }
 .recent-item:hover { background: var(--t2); }
