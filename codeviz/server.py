@@ -84,6 +84,7 @@ class CompareChatIn(BaseModel):
     message: str
     row: str | None = None         # the matrix row the user has selected
     capabilities: dict = {}
+    turn: str | None = None        # client's id for this turn; saved on both messages (D-046)
 
 
 class KbAskIn(BaseModel):
@@ -817,7 +818,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             raise HTTPException(400, "A compared codebase was removed; rebuild the comparison")
         cfg = provider_cfg(body.provider)
         agent_caps = effective_caps(cfg, body.capabilities)
-        user_msg = {"role": "user", "content": body.message.strip(), **({"row": body.row} if body.row else {})}
+        turn = {"turn": body.turn[:64]} if body.turn else {}
+        user_msg = {"role": "user", "content": body.message.strip(), **({"row": body.row} if body.row else {}), **turn}
         history = [*store.get_comparison_chat(cid)["messages"], user_msg]
         comp = Comparison.model_validate(rec["result"])
 
@@ -837,7 +839,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                                               capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids,
                                               scope=cid)
             used = [k for k, v in agent_caps.items() if v is True]
-            msgs = [*history, {"role": "assistant", "content": reply,
+            msgs = [*history, {"role": "assistant", "content": reply, **turn,
                                "model": getattr(provider, "last_model", None) or cfg.model,
                                **({"capabilities": used} if used else {}),
                                **({"access": access} if any(a != "local" for a in access.values()) else {})}]

@@ -111,7 +111,9 @@ v0.10.2 published 2026-12-10: D-043 comparison chat reads dev-box code through t
 `POST /api/kb/v1/codebases/<id>/tool`, gateway `/tool`, scoped `codeviz mcp` via CODEVIZ_MCP_SCOPE for Claude Code/Codex).
 v0.10.3 published 2026-12-10: D-044 comparison source access (access banner + per-comparison
 grants in `desktop/grants.js`, `/v1/access`, `X-Codeviz-Grant`, what-actually-ran tags); D-045 safe in-app updates
-(staged, verified swap; never deletes the live app; `update-status.json`). Next releases: patch bumps (0.10.3…).
+(staged, verified swap; never deletes the live app; `update-status.json`).
+v0.10.4 published 2026-12-10: D-046 `waitJob` pins the job's backend; comparison chat turn ids + recovery of saved replies.
+Next releases: patch bumps (0.10.4…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

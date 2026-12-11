@@ -102,6 +102,9 @@ async function api(path, opts = {}) {
 
 async function waitJob(job, onLog = () => {}, backend = null) {
   if (job.cached) return job.result;
+  // Poll the machine the job was submitted to, fixed now: state.backend follows whatever codebase
+  // is open, and polling another machine for this job id gets a 404 (D-046).
+  backend = backend ?? state.backend;
   let j = job;
   for (;;) {
     onLog(j.log || []);
@@ -109,7 +112,7 @@ async function waitJob(job, onLog = () => {}, backend = null) {
     if (j.status === "error") { const e = new Error(j.error || "Job failed"); e.info = j.error_info; e.log = j.log; throw e; }
     if (j.status === "cancelled") { const e = new Error("Cancelled"); e.cancelled = true; throw e; }
     await sleep(900);
-    try { j = await api(`/api/jobs/${job.id}`, backend ? { backend } : {}); }
+    try { j = await api(`/api/jobs/${job.id}`, { backend }); }
     catch (e) {
       // 404: the backend restarted and in-memory jobs are gone (saved results stay). Anything else
       // (tunnel drop, sleep): keep polling — the desktop app reconnects (D-030).
@@ -2492,30 +2495,52 @@ function cmpSuggestions(row) {
 async function sendCmpChat(text) {
   text = text.trim();
   if (!text || cmp.busy || !cmp.rec) return;
-  const cid = cmp.rec.meta.id, box = $("#cpMsgs"), cb = cmp.backend;
+  const cid = cmp.rec.meta.id, box = $("#cpMsgs"), cb = cmp.backend, row = cmp.row;
   if (state.mbackend !== cb) await useMachine(cb);   // the comparison's machine answers (D-035)
+  // A stable id for this turn: the saved reply carries it, so recovery can't mistake an earlier
+  // answer to the same question for this one (D-046).
+  const turn = crypto.randomUUID ? crypto.randomUUID() : `t-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   cmp.busy = true;
   $("#cpInput").value = "";
   if ($(".suggest", box)) box.innerHTML = "";
-  box.insertAdjacentHTML("beforeend", cmpMsgHtml({ role: "user", content: text, row: cmp.row })
+  $(".cmp-retry", box)?.remove();
+  box.insertAdjacentHTML("beforeend", cmpMsgHtml({ role: "user", content: text, row })
     + `<div class="msg bot thinking cmp-pending"><span class="shimmer">Reading the codebases…</span><div class="steps"></div></div>`);
   box.scrollTop = box.scrollHeight;
   try {
     const job = await api(`/api/comparisons/${cid}/chat`, { method: "POST", backend: cb,
-      body: { provider: providerBodyFor(cb), message: text, row: cmp.row, capabilities: chatCaps() } });
+      body: { provider: providerBodyFor(cb), message: text, row, capabilities: chatCaps(), turn } });
     await waitJob(job, (log) => {
       const steps = log.filter((l) => /^\[\d+\]/.test(l)), el = $(".cmp-pending .steps", box);
       if (el) el.innerHTML = steps.slice(-4).map((x) => `<div>${esc(x.replace(/^\[\d+\]\s*/, ""))}</div>`).join("");
       box.scrollTop = box.scrollHeight;
-    });
+    }, cb);
   } catch (e) {
-    $(".cmp-pending", box)?.remove();
-    box.insertAdjacentHTML("beforeend", `<div class="msg err">${esc(e.message)}</div>`);
     cmp.busy = false;
+    // The job's status is gone (backend restarted, or it was lost in transit). The reply may still
+    // have been saved: look for this turn in the saved conversation before calling it a failure.
+    if (e.info?.kind === "lost" && await cmpRecoverTurn(cid, cb, turn)) return;
+    $(".cmp-pending", box)?.remove();
+    const lost = e.info?.kind === "lost";
+    box.insertAdjacentHTML("beforeend", `<div class="msg err cmp-retry">${esc(lost
+      ? "The answer's progress was lost and it wasn't saved (the backend probably restarted)." : e.message)}`
+      + `${lost ? ` <button class="btn sm" data-retry>Ask again</button>` : ""}</div>`);
+    const b = $(".cmp-retry [data-retry]", box);
+    if (b) b.onclick = () => { $(".cmp-retry", box)?.remove(); box.lastElementChild?.matches(".msg.user") && box.lastElementChild.remove(); cmp.row = row; sendCmpChat(text); };
     return;
   }
   cmp.busy = false;
   if (cmp.rec?.meta.id === cid && cmp.view === "chat") loadCmpChat();
+}
+
+// Is the reply to `turn` saved? If so, show the conversation (with it) instead of an error.
+async function cmpRecoverTurn(cid, backend, turn) {
+  try {
+    const chat = await api(`/api/comparisons/${cid}/chat`, { backend });
+    if (!chat.messages.some((m) => m.role === "assistant" && m.turn === turn)) return false;
+    if (cmp.rec?.meta.id === cid && cmp.view === "chat") loadCmpChat();
+    return true;
+  } catch { return false; }
 }
 
 // Answers tag code with the codebase key ("sglang:python/x.py:120", "ext:Class.method"); each
