@@ -6,6 +6,38 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-051 · 2026-12-10 · Exports carry when things happened (for Atlas's timeline)
+
+Atlas files items on its timeline by `eventDate` and never substitutes the capture/receive time,
+so an export without dates would have to be estimated by a model. Now:
+- Questions and answers store `at` (epoch seconds) from 0.10.7 on; older messages have none.
+- Exports carry ISO 8601 times with the UTC offset (`export.iso`): conversation = first question →
+  last answer (older chats: last update only, start unknown), walkthrough = traced, diagram = drawn
+  (level `created_at`), plus the export time. They're in the Markdown header and in `meta`
+  (`created_at`, `updated_at`, `exported_at`).
+- `atlas.dates(meta)` adds `eventDate {value, basis: "event", evidence}`, `documentMetadata
+  {createdAt, modifiedAt}` and `exportedAt` to the intake item; the Atlas proposal asks Atlas to
+  keep a source-supplied `eventDate` (not estimated, protected from enrichment).
+- The duplicate key ignores the "Exported from Codeviz" line (now to the second), so re-sending
+  unchanged content still matches.
+
+## D-049b · 2026-12-10 · Chat answers never scroll sideways; UI files are revalidated
+
+**Bug (0.10.6):** after widening/narrowing the comparison chat, a horizontal scrollbar appeared and
+the answer text was cut off on the left. Messages are flex items in a column; flex items default to
+`min-width: auto` (their min-content width), so one long code line, unbreakable path or table made
+the whole message — and the list — wider than the panel, even though code blocks scroll themselves.
+Not comparison-specific; resizing made it visible.
+
+**Fix:** `.msg { min-width: 0 }`, `.msgs { overflow-x: hidden }`, long words/paths wrap
+(`overflow-wrap: anywhere` in prose and inline code; table cells only break when they must,
+headers don't), code blocks keep `white-space: pre` and scroll inside, tables scroll inside.
+Checked at 380/440/560/700px: list scrollWidth == clientWidth.
+
+**Also:** the UI's files (`/`, `/static/*`) are now sent with `Cache-Control: no-cache`, so the web
+view revalidates them on each load instead of reusing an old stylesheet after an update (seen while
+testing this fix: the browser kept the previous `style.css`).
+
 ## D-050 · 2026-12-10 · Answers say which tools actually ran; warn when MCP has nothing to use
 
 **Problem:** under each answer, "used web · mcp" listed the capabilities that were *switched on*,

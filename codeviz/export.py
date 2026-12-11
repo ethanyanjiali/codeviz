@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import time
 import urllib.parse
+from datetime import datetime
 
 MARKDOWN = "text/markdown"
 
@@ -90,8 +91,20 @@ def slug(text: str, limit: int = 60) -> str:
     return (s[:limit].rstrip("-") or "codeviz")
 
 
-def _when(ts: float | None = None) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts or time.time()))
+def iso(ts: float | None) -> str | None:
+    """ISO 8601 in local time with its UTC offset ("2026-12-10T14:02:11-08:00"), or None (D-051)."""
+    if not ts:
+        return None
+    return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+
+
+def times_of(messages: list[dict], chat_updated: float | None = None) -> tuple[str | None, str | None]:
+    """(first question, last activity) of a conversation as ISO strings. Messages saved before
+    0.10.7 have no times: the start is then unknown and the end is the chat's last update."""
+    stamps = [m["at"] for m in messages if isinstance(m.get("at"), (int, float))]
+    start = min(stamps) if stamps else None
+    end = max(stamps) if stamps else chat_updated
+    return iso(start), iso(end)
 
 
 def codebase_info(meta: dict, index: dict | None) -> dict:
@@ -107,13 +120,18 @@ def _header(title: str, lines: list[str]) -> list[str]:
 
 def conversation(title: str, about: list[str], messages: list[dict], codebases: list[dict],
                  kind: str, bases: dict[str | None, str | None], codeviz_url: str | None = None,
-                 extra: dict | None = None) -> dict:
+                 extra: dict | None = None, chat_updated: float | None = None) -> dict:
     """A conversation (codebase, component or comparison chat) as a document."""
     models = sorted({m["model"] for m in messages if m.get("role") == "assistant" and m.get("model")})
+    started, updated = times_of(messages, chat_updated)
+    exported = iso(time.time())
+    when = (f"Conversation: {started} → {updated}" if started and started != updated
+            else f"Conversation: {updated}" if updated else "")
     head = [*about,
             "Codebases: " + " · ".join(f"{c['name']}" + (f" @ {c['revision'][:10]}" if c.get("revision") else "")
                                       for c in codebases),
-            f"Exported from Codeviz on {_when()}" + (f" · answered by {', '.join(models)}" if models else ""),
+            when,
+            f"Exported from Codeviz: {exported}" + (f" · answered by {', '.join(models)}" if models else ""),
             f"Open in Codeviz: <{codeviz_url}>" if codeviz_url else ""]
     out = _header(title, head)
     for m in messages:
@@ -126,7 +144,8 @@ def conversation(title: str, about: list[str], messages: list[dict], codebases: 
             out += [link_citations(m.get("content", "").strip(), bases), ""]
     text = "\n".join(out).rstrip() + "\n"
     return {"title": title, "filename": f"{slug(title)}.md", "mime": MARKDOWN, "text": text,
-            "meta": {"app": "codeviz", "kind": kind, "codebases": codebases, "exported_at": time.time(),
+            "meta": {"app": "codeviz", "kind": kind, "codebases": codebases,
+                     "created_at": started, "updated_at": updated, "exported_at": exported,
                      "codeviz_url": codeviz_url, "questions": sum(m.get("role") == "user" for m in messages),
                      **(extra or {})}}
 
@@ -143,14 +162,17 @@ def _paragraphs(md: str) -> str:
 
 
 def walkthrough_doc(title: str, body_md: str, codebase: dict, base: str | None,
-                    codeviz_url: str | None = None, extra: dict | None = None) -> dict:
+                    codeviz_url: str | None = None, extra: dict | None = None, created: float | None = None) -> dict:
     """A walkthrough (already rendered as Markdown by walkthrough.markdown) as a document."""
     lines = body_md.splitlines()
     body = "\n".join(lines[1:]).lstrip() if lines and lines[0].startswith("# ") else body_md
+    traced, exported = iso(created), iso(time.time())
     head = [f"Codebase: {codebase['name']}" + (f" @ {codebase['revision'][:10]}" if codebase.get("revision") else ""),
-            f"Exported from Codeviz on {_when()}",
+            f"Traced: {traced}" if traced else "",
+            f"Exported from Codeviz: {exported}",
             f"Open in Codeviz: <{codeviz_url}>" if codeviz_url else ""]
     text = "\n".join(_header(title, head)) + "\n" + _paragraphs(link_citations(body, {None: base})).rstrip() + "\n"
     return {"title": title, "filename": f"{slug(title)}.md", "mime": MARKDOWN, "text": text,
-            "meta": {"app": "codeviz", "kind": "walkthrough", "codebases": [codebase], "exported_at": time.time(),
+            "meta": {"app": "codeviz", "kind": "walkthrough", "codebases": [codebase],
+                     "created_at": traced, "updated_at": traced, "exported_at": exported,
                      "codeviz_url": codeviz_url, **(extra or {})}}

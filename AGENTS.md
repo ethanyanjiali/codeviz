@@ -117,7 +117,9 @@ v0.10.5 published 2026-12-10: D-047 history menu lists every comparison conversa
 v0.10.6 published 2026-12-10: D-048 export conversations/walkthroughs/diagrams to Atlas (proposed local app intake) or a file.
 D-049 chat panels: no forced scroll while answering, growing inputs, resizable panel width (≤50%).
 D-050 answers store `tools_used` (what ran); MCP-has-no-usable-servers warning; claude.ai connectors flagged.
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.7…).
+v0.10.7 published 2026-12-10: D-049b chat answers never scroll sideways; UI files sent no-cache.
+D-051 exports carry ISO times (message `at`, eventDate/documentMetadata/exportedAt to Atlas).
+Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.8…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

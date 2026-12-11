@@ -60,3 +60,12 @@ def test_answers_store_tools_used_and_mcp_list_counts_usable(tmp_path, mini_repo
     assert "capabilities" in bot                                                 # what was on, kept
     info = c.post("/api/mcp-servers", json={"provider": PROV}).json()
     assert info["listed"] and info["usable"] == 0
+
+
+def test_ui_files_are_revalidated_on_every_load(tmp_path):
+    """D-049b: after an update the web view must not reuse a cached stylesheet or script."""
+    c = TestClient(create_app(Store(tmp_path / "d"), JobManager(), tmp_path / "c"))
+    for path in ("/", "/static/style.css", "/static/app.js"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+    assert "cache-control" not in c.get("/api/health").headers

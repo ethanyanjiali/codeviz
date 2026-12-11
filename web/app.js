@@ -3649,6 +3649,13 @@ function exportWalkthrough(anchor) {
     build: async () => ({ ...(await exportDoc({ kind: "walkthrough", repo, wid: rec.meta.id, link_backend: linkBackend(b) }, b)), kind: "walkthrough" }) });
 }
 
+// ISO 8601 in local time with the UTC offset, like the backend's export times (D-051).
+function isoLocal(ms) {
+  const d = new Date(ms), pad = (n) => String(Math.abs(n)).padStart(2, "0"), off = -d.getTimezoneOffset();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    + `${off >= 0 ? "+" : "-"}${pad(Math.trunc(off / 60))}:${pad(off % 60)}`;
+}
+
 // The current level as a model for diagramSvg (geometry from the layout, colours resolved).
 function diagramModel() {
   const parts = Object.fromEntries((state.level?.result.parts || []).map((p) => [p.id, p]));
@@ -3664,8 +3671,9 @@ function diagramModel() {
   const labels = $$("#edgeLabels .elabel").map((el) => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), text: el.textContent }));
   const where = state.trail.length ? state.trail.map((t) => t.name).join(" › ") : "Overview";
   const rev = state.level?.meta?.revision?.id || state.repo?.revision?.id;
-  const sub = ["Codeviz", rev ? `revision ${String(rev).slice(0, 10)}` : "", new Date().toISOString().slice(0, 10)].filter(Boolean).join(" · ");
-  return { title: `${state.repo.repo_name} · ${where}`, subtitle: sub, width: state.graph.w, height: state.graph.h, nodes, edges, labels };
+  const drawn = state.level?.meta?.created_at ? isoLocal(state.level.meta.created_at * 1000) : null;
+  const sub = ["Codeviz", rev ? `revision ${String(rev).slice(0, 10)}` : "", drawn ? `drawn ${drawn.slice(0, 16).replace("T", " ")}` : ""].filter(Boolean).join(" · ");
+  return { title: `${state.repo.repo_name} · ${where}`, subtitle: sub, width: state.graph.w, height: state.graph.h, nodes, edges, labels, drawn };
 }
 
 function exportDiagram(anchor) {
@@ -3677,7 +3685,8 @@ function exportDiagram(anchor) {
     build: async (fmt) => {
       const svg = CodevizExport.diagramSvg(model);
       const meta = { kind: "diagram", codebases: [{ name: repo.repo_name, revision: model.subtitle.match(/revision (\S+)/)?.[1] || null }],
-        level: state.path, level_names: state.trail.map((t) => t.name), exported_at: Date.now() / 1000, machine: b };
+        level: state.path, level_names: state.trail.map((t) => t.name), machine: b,
+        created_at: model.drawn, updated_at: model.drawn, exported_at: isoLocal(Date.now()) };
       if (fmt === "svg") return { title: model.title, filename: `${base}.svg`, mime: "image/svg+xml", text: svg, kind: "diagram", meta };
       return { title: model.title, filename: `${base}.png`, mime: "image/png", blob: await CodevizExport.svgToPng(svg, 2), kind: "diagram", meta };
     } });
