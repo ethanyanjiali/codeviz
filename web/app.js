@@ -392,7 +392,7 @@ function syncProviderForm() {
     .catch(() => { $("#pvModels").innerHTML = ""; });
 }
 
-function saveProvider() { localStorage.setItem(provKey(state.mbackend), JSON.stringify(state.provider)); }
+function saveProvider() { localStorage.setItem(provKey(state.mbackend), JSON.stringify(state.provider)); if (typeof cmpAccessSoon === "function") cmpAccessSoon(); }
 
 /* Chat agent capabilities (D-026). Stored per browser; older installs have none saved -> defaults. */
 const CAP_DEFAULTS = { web: true, mcp: true, shell: false };
@@ -2342,10 +2342,18 @@ const cmpMsgHtml = (m) => {
     const row = m.row && cmp.rec.result.rows.find((r) => r.id === m.row);
     return `${row ? `<div class="msg-view">about ${esc(row.role)}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`;
   }
-  // D-043: which codebases this answer could read in source (dev-box ones go through the connection).
-  const acc = Object.entries(m.access || {}).filter(([, a]) => a !== "local").map(([k, a]) => a === "remote"
-    ? `<span class="acc ok" title="Read its code on the dev box through the connection">${esc(k)}: read on its dev box</span>`
-    : `<span class="acc gap" title="${esc(a.replace(/^unavailable: /, ""))}">${esc(k)}: not read in source</span>`).join("");
+  // D-044: what actually ran for each dev-box codebase this turn. Only a successful source read
+  // says "Read on dev box"; 0.10.2 messages ("remote" = allowed) show as "Source available".
+  const acc = Object.entries(m.access || {}).filter(([, a]) => a !== "local").map(([k, a]) => {
+    const [kind, why = ""] = a.split(/:\s(.+)/s);
+    const tag = { read: ["ok", "Read on dev box", "Read source excerpts from its dev box this turn"],
+      remote: ["avail", "Source available", "Its source was available (this answer predates read tracking)"],
+      unused: ["avail", "Source available, not read", "Its source was available, but the agent didn't read it this turn"],
+      failed: ["gap", "Read failed", why], blocked: ["gap", "Not read in source", why],
+      unavailable: ["gap", "Not read in source", why] }[kind] || ["gap", "Not read in source", a];
+    return `<span class="acc ${tag[0]}" title="${esc(tag[2])}">${esc(k)}: ${tag[1]}</span>`
+      + (tag[0] === "gap" && why ? `<span class="acc-why">${esc(why)}</span>` : "");
+  }).join("");
   return `<div class="msg bot">${md(m.content)}${acc ? `<div class="msg-access">${acc}</div>` : ""}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
 };
 
@@ -2357,12 +2365,120 @@ async function loadCmpChat() {
   let chat;
   try { chat = await api(`/api/comparisons/${cid}/chat`, { backend: cmp.backend }); } catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
   if (cmp.rec?.meta.id !== cid) return;
+  cmp.lastChat = chat.messages;
+  loadCmpAccess();
   box.innerHTML = chat.messages.length ? chat.messages.map(cmpMsgHtml).join("")
     : `<div class="suggest">${cmpSuggestions(row).map((s) => `<button>${esc(s)}</button>`).join("")}</div>`;
   $$(".suggest button", box).forEach((b) => b.onclick = () => sendCmpChat(b.textContent));
   box.scrollTop = box.scrollHeight;
   linkifyCompareChat(box);
 }
+
+/* ---- source access for dev-box codebases (D-044): shown before the chat, with the fix for each */
+async function loadCmpAccess() {
+  const el = $("#cpAccess"), rec = cmp.rec;
+  if (!rec?.cross_machine) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  let res;
+  try {
+    res = await api(`/api/comparisons/${rec.meta.id}/access`, { method: "POST", backend: cmp.backend,
+      body: { provider: providerBodyFor(cmp.backend) } });
+  } catch (e) { el.innerHTML = `<div class="ca-row"><span class="ca-text">Couldn't check source access: ${esc(e.message)}</span></div>`; el.classList.remove("hidden"); return; }
+  if (cmp.rec !== rec) return;
+  cmp.access = res;
+  const remote = res.members.filter((m) => m.status !== "local");
+  const desk = window.codevizDesktop;
+  const row = (m) => {
+    const who = `<b>${esc(m.key)}</b> <span class="muted">on ${esc(m.host || m.backend)}</span>`;
+    if (m.status === "available") {
+      return `<div class="ca-row ok"><span class="ca-dot"></span><span class="ca-text">${who} · source available`
+        + `${m.via === "grant" ? " to this comparison" : " (connection shared with tools)"}</span>`
+        + (m.via === "grant" && desk?.grants ? `<button class="btn sm ghost" data-ca="revoke" data-k="${esc(m.key)}">Revoke</button>` : "") + `</div>`;
+    }
+    const label = { allow: "Allow comparison chat", connect: "Connect", relink: "Re-link connection", switch_provider: "Switch provider" }[m.action];
+    const canAct = label && (m.action === "switch_provider" || desk);
+    return `<div class="ca-row gap"><span class="ca-dot"></span><span class="ca-text">${who} · ${esc(m.reason)}</span>`
+      + (canAct ? `<button class="btn sm${m.action === "allow" ? " primary" : ""}" data-ca="${m.action}" data-k="${esc(m.key)}">${label}</button>` : "")
+      + `</div>`;
+  };
+  const retry = cmpRetryable();
+  el.innerHTML = remote.map(row).join("")
+    + (retry ? `<div class="ca-row"><span class="ca-text muted">Source access changed since the last answer.</span><button class="btn sm" data-ca="retry">Ask again</button></div>` : "");
+  el.classList.toggle("hidden", !remote.length);
+  $$("[data-ca]", el).forEach((b) => b.onclick = () => cmpAccessAction(b.dataset.ca, res.members.find((m) => m.key === b.dataset.k), b));
+}
+
+// The last answer couldn't read a codebase that is available now → offer to ask the same question again.
+function cmpRetryable() {
+  const msgs = cmp.lastChat || [], last = msgs[msgs.length - 1];
+  if (!last || last.role !== "assistant" || !last.access || !cmp.access) return null;
+  const now = Object.fromEntries(cmp.access.members.map((m) => [m.key, m.status]));
+  const fixed = Object.entries(last.access).some(([k, a]) => /^(blocked|unavailable|failed)/.test(a) && now[k] === "available");
+  const q = [...msgs].reverse().find((m) => m.role === "user");
+  return fixed && q ? q : null;
+}
+
+async function cmpAccessAction(action, m, btn) {
+  const desk = window.codevizDesktop, scope = cmp.access?.scope, el = $("#cpAccess");
+  try {
+    if (action === "retry") {
+      const q = cmpRetryable();
+      if (q) { if (q.row !== undefined) cmp.row = q.row || null; sendCmpChat(q.content); }
+      return;
+    }
+    if (action === "switch_provider") return openSettings("model");
+    if (action === "allow") {
+      const r = btn.closest(".ca-row");
+      if (!r.nextElementSibling?.classList.contains("ca-consent")) {
+        r.insertAdjacentHTML("afterend", `<div class="ca-consent">
+          <p>Let this comparison's chat read <b>${esc(m.name || m.key)}</b> on <b>${esc(m.host)}</b>: search, list folders, find symbols and read files. Nothing else, and never commands.</p>
+          <p>Source excerpts it reads are sent to the selected model provider. This doesn't share ${esc(m.host)} with other tools; you can revoke it here any time.</p>
+          <div class="ca-btns"><button class="btn sm ghost" data-c="no">Cancel</button><button class="btn sm primary" data-c="yes">Allow</button></div></div>`);
+        const c = r.nextElementSibling;
+        $("[data-c=no]", c).onclick = () => c.remove();
+        $("[data-c=yes]", c).onclick = async () => { await desk.grants.add({ scope, machine: m.backend, repo: m.repo }); loadCmpAccess(); };
+      }
+      return;
+    }
+    if (action === "revoke") { await desk.grants.revoke({ scope, machine: m.backend, repo: m.repo }); return loadCmpAccess(); }
+    if (action === "connect") {
+      btn.disabled = true; btn.textContent = "Connecting…";
+      await desk.backends.connect(m.backend);
+      return loadCmpAccess();
+    }
+    if (action === "relink") {
+      const conns = (await desk.connections.list()) || [];
+      const r = btn.closest(".ca-row");
+      if (r.nextElementSibling?.classList.contains("ca-consent")) return;
+      r.insertAdjacentHTML("afterend", `<div class="ca-consent"><p>Which connection is <b>${esc(m.host)}</b> now? The codebase keeps its id on the box.</p>
+        ${conns.length ? `<select class="ca-sel">${conns.map((c) => `<option value="${esc(c.id)}" data-host="${esc(c.host || "")}">${esc(c.label || c.host)}${c.host ? ` (${esc(c.host)})` : ""}</option>`).join("")}</select>`
+          : `<p class="muted">No connections yet. Add one in Settings → Connections.</p>`}
+        <div class="ca-btns"><button class="btn sm ghost" data-c="no">Cancel</button>${conns.length ? `<button class="btn sm primary" data-c="yes">Re-link</button>` : ""}</div></div>`);
+      const c = r.nextElementSibling;
+      $("[data-c=no]", c).onclick = () => c.remove();
+      const yes = $("[data-c=yes]", c);
+      if (yes) yes.onclick = async () => {
+        const sel = $(".ca-sel", c), opt = sel.selectedOptions[0];
+        await api(`/api/comparisons/${cmp.rec.meta.id}/relink`, { method: "POST", backend: cmp.backend,
+          body: { key: m.key, backend: sel.value, host: opt.dataset.host || null } });
+        const rec = await api(`/api/comparisons/${cmp.rec.meta.id}`, { backend: cmp.backend });
+        cmp.rec = { ...rec, backend: cmp.backend };
+        loadCmpAccess();
+      };
+    }
+  } catch (e) {
+    el.insertAdjacentHTML("beforeend", `<div class="ca-row gap"><span class="ca-text">${esc(e.message || String(e))}</span></div>`);
+    if (btn) btn.disabled = false;
+  }
+}
+
+// Re-check access when a connection comes or goes, or the model changes, while the chat is open.
+let cmpAccessTimer = null;
+function cmpAccessSoon() {
+  if (!cmp.open || cmp.view !== "chat" || !cmp.rec?.cross_machine) return;
+  clearTimeout(cmpAccessTimer);
+  cmpAccessTimer = setTimeout(loadCmpAccess, 400);
+}
+window.codevizDesktop?.backends?.onChange(cmpAccessSoon);
 
 function cmpSuggestions(row) {
   const names = cmp.rec.repos.map((r) => r.name);

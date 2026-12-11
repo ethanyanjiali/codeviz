@@ -21,9 +21,12 @@ Everything runs where the code is (local backend or a remote dev box); nothing h
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import inspect
+import json
+import os
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -501,6 +504,14 @@ def _accepts(fn, name: str) -> bool:
         return False
 
 
+def remote_mode(provider: Provider) -> str | None:
+    """How a provider can read dev-box code: "tools", "mcp" or None (D-043)."""
+    mode = getattr(provider, "remote_code", "tools")
+    if mode == "mcp" and not _accepts(provider.chat, "remote_mcp"):
+        return None
+    return mode
+
+
 def access_of(indexes: list[dict], keys: list[str], remote: dict, missing: dict) -> dict[str, str]:
     """How the chat reads each codebase: "local", "remote" (through the gateway) or "unavailable: why"."""
     out = {}
@@ -513,17 +524,18 @@ def access_of(indexes: list[dict], keys: list[str], remote: dict, missing: dict)
 def compare_chat_turn(provider: Provider, indexes: list[dict], comp: Comparison, rel: dict, row_id: str | None,
                       history: list[dict], emit=print, capabilities: dict | None = None,
                       remote: dict | None = None, missing: dict | None = None,
-                      remote_ids: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
+                      remote_ids: dict[str, str] | None = None, scope: str | None = None
+                      ) -> tuple[str, dict[str, str]]:
     """One chat turn. `remote` = {key: RemoteRepoTools} for dev-box codebases reachable now,
     `missing` = {key: why not}, `remote_ids` = {key: "<machine>/<repo id>"} (for a CLI agent's
-    scoped MCP server). Returns (reply, access per key)."""
+    scoped MCP server), `scope` = the comparison id (the grant sent to the gateway, D-044).
+    Returns (reply, what actually ran per key: see remote_code.turn_access)."""
+    from .remote_code import scoped_mcp, turn_access
     c = capabilities or {}
     remote, missing = remote or {}, missing or {}
     keys = codebase_keys(indexes)
     by_label = dict(zip(LABELS, keys, strict=False))
-    mode = getattr(provider, "remote_code", "tools")
-    if mode == "mcp" and not _accepts(provider.chat, "remote_mcp"):
-        mode = None
+    mode = remote_mode(provider)
     if remote and mode is None:
         missing = {**missing, **{k: "the selected model provider can't use Codeviz's remote code tools" for k in remote}}
         remote = {}
@@ -537,23 +549,56 @@ def compare_chat_turn(provider: Provider, indexes: list[dict], comp: Comparison,
         if not ix.get("external"):
             return head + f"at {ix['repo']} (readable here)"
         if access[k] == "remote":
-            return head + f"on {ix['host']}: readable through {tool_word} with codebase=\"{k}\" (read-only)"
-        return head + f"on {ix['host']}: CAN'T be read now ({access[k].removeprefix('unavailable: ')}); only its summary and the matrix"
+            return head + (f"on {ix['host']}: readable through {tool_word} with codebase=\"{k}\" (read-only). "
+                           "It is NOT on this Mac: don't look for it in the local filesystem")
+        return head + (f"on {ix['host']}: CAN'T be read now ({access[k].removeprefix('unavailable: ')}); only its "
+                       "summary and the matrix. It is NOT on this Mac: don't look for it in the local filesystem")
     where = "\n".join(line(lab, k, ix) for lab, k, ix in zip(LABELS, keys, indexes, strict=False))
     context = (f"## Codebases\n{where}\nRelation: {rel.get('mode', 'independent')}; "
                f"{keys[0]} is the base.\n\n{_matrix_text(comp, by_label)}\n\n{_row_text(row, by_label)}")
     system = COMPARE_CHAT_SYSTEM.replace("{example}", keys[-1]) + _caps_note(c) + "\n\n" + context
     local = [ix["repo"] for ix in indexes if not ix.get("external")]
     extra = {"extra_dirs": local[1:]} if _accepts(provider.chat, "extra_dirs") and len(local) > 1 else {}
+    usage_file = None
     if mode == "mcp" and remote:
-        from .remote_code import scoped_mcp
-        extra["remote_mcp"] = scoped_mcp({k: (remote_ids or {})[k] for k in remote})
+        import tempfile
+        fd, usage_file = tempfile.mkstemp(prefix="codeviz-mcp-usage-", suffix=".jsonl")
+        os.close(fd)
+        extra["remote_mcp"] = scoped_mcp({k: (remote_ids or {})[k] for k in remote}, grant=scope, usage_file=usage_file)
     emit(f"Comparing {' · '.join(keys)}…")
     for k, a in access.items():
         if a == "remote":
-            emit(f"{k}: reading its code on the dev box through the connection")
+            emit(f"{k}: source available on its dev box (read-only)")
         elif a.startswith("unavailable"):
             emit(f"{k}: {a}")
-    reply = provider.chat(system, history, tools.specs(bool(c.get("shell"))) if tools.keys else [], tools.run, emit,
-                          workdir=local[0] if local else None, capabilities=c, **extra)
-    return reply, access
+    try:
+        reply = provider.chat(system, history, tools.specs(bool(c.get("shell"))) if tools.keys else [], tools.run,
+                              emit, workdir=local[0] if local else None, capabilities=c, **extra)
+        usage, started = [], None
+        if usage_file:
+            usage = _read_usage(usage_file)
+            started = any(u.get("event") == "started" for u in usage)
+    finally:
+        if usage_file:
+            with contextlib.suppress(OSError):
+                os.unlink(usage_file)
+    external = {k for k, ix in zip(keys, indexes, strict=False) if ix.get("external")}
+    return reply, turn_access(keys, external, remote if mode == "tools" else {k: _NoUsage() for k in remote},
+                              missing, usage, started)
+
+
+class _NoUsage:
+    """Stand-in for remote tools that ran in another process (a CLI agent's MCP server)."""
+    usage: list = []
+
+
+def _read_usage(path: str) -> list[dict]:
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                with contextlib.suppress(ValueError):
+                    out.append(json.loads(line))
+    except OSError:
+        pass
+    return out

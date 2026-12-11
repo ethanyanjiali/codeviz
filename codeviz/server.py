@@ -28,7 +28,7 @@ from .explain.tasks import neighbours
 from . import kb, walkthrough
 from . import remote_code
 from .explain.repo_tools import TOOL_SPECS, RepoTools
-from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
+from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, remote_mode, external_index, snapshot, generate_comparison, needs_import_paths, relation
 from .indexer import INDEXER_VERSION, analyze_repo, code_highlights, level_coverage, modules_in_scope
 from .indexer.fs import Budget, vcs_revision
 from .jobs import JobManager
@@ -67,6 +67,16 @@ class CompareIn(BaseModel):
 class KbToolIn(BaseModel):
     name: str
     args: dict = {}
+
+
+class CompareAccessIn(BaseModel):
+    provider: "ProviderIn | None" = None
+
+
+class CompareRelinkIn(BaseModel):
+    key: str
+    backend: str
+    host: str | None = None
 
 
 class CompareChatIn(BaseModel):
@@ -762,6 +772,42 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             raise HTTPException(404, "no such conversation")
         return rec
 
+    def cmp_members(rec: dict) -> list[dict]:
+        return rec["meta"].get("members") or [{"backend": "local", "repo": r} for r in rec["meta"]["repos"]]
+
+    def cmp_keys(members: list[dict]) -> list[str]:
+        return codebase_keys([store.index(m["repo"]) if m["backend"] == "local" and store.has_repo(m["repo"]) else
+                              {"repo_name": m.get("name") or m["repo"], "external": True} for m in members])
+
+    @app.post("/api/comparisons/{cid}/access")
+    def comparison_access(cid: str, body: CompareAccessIn):
+        """Before (and between) chat turns: can the selected provider read each codebase's source,
+        and if not, what fixes it (D-044)."""
+        rec = need_comparison(cid)
+        members = cmp_members(rec)
+        keys = cmp_keys(members)
+        mode = remote_mode(provider_factory(provider_cfg(body.provider))) if body.provider else "tools"
+        acc, _ = remote_code.source_access(members, keys, mode, cid, gateway_factory or remote_code.gateway)
+        return {"scope": cid, "members": [{"key": k, "name": m.get("name") or m["repo"], **acc[k]}
+                                          for k, m in zip(keys, members, strict=False)]}
+
+    @app.post("/api/comparisons/{cid}/relink")
+    def comparison_relink(cid: str, body: CompareRelinkIn):
+        """Point a dev-box codebase at a current connection (its old connection was removed and
+        re-added under a new id). The box-side repo id is unchanged."""
+        rec = need_comparison(cid)
+        members = cmp_members(rec)
+        keys = cmp_keys(members)
+        if body.key not in keys:
+            raise HTTPException(400, "No such codebase in this comparison")
+        i = keys.index(body.key)
+        if members[i]["backend"] == "local" or body.backend == "local":
+            raise HTTPException(400, "Only dev-box codebases can be re-linked")
+        members[i] = {**members[i], "backend": body.backend, **({"host": body.host} if body.host else {})}
+        meta = {k: v for k, v in rec["meta"].items() if k not in ("id", "generated_at")}
+        store.save_comparison(cid, {**meta, "members": members}, rec["relation"], rec["result"], rec["refs"])
+        return {"ok": True}
+
     @app.post("/api/comparisons/{cid}/chat")
     def comparison_chat(cid: str, body: CompareChatIn):
         rec = need_comparison(cid)
@@ -783,12 +829,13 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             keys = codebase_keys(indexes)
             # Dev-box codebases: read their code through the desktop app's gateway when the box is
             # connected and shared with tools (D-043); otherwise the answer names the gap.
-            rtools, missing = remote_code.resolve(members, keys, getattr(provider, "remote_code", "tools"),
-                                                  gateway_factory or remote_code.gateway)
+            rtools, missing = remote_code.resolve(members, keys, remote_mode(provider),
+                                                  gateway_factory or remote_code.gateway, scope=cid)
             rids = {k: f"{m['backend']}/{m['repo']}" for k, m in zip(keys, members, strict=False) if m["backend"] != "local"}
             reply, access = compare_chat_turn(provider, indexes, comp, rec["relation"], body.row,
                                               [{"role": m["role"], "content": m["content"]} for m in history], emit,
-                                              capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids)
+                                              capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids,
+                                              scope=cid)
             used = [k for k, v in agent_caps.items() if v is True]
             msgs = [*history, {"role": "assistant", "content": reply,
                                "model": getattr(provider, "last_model", None) or cfg.model,

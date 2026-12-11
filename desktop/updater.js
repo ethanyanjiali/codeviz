@@ -86,36 +86,69 @@ function appBundlePath(exePath) {
   return m ? m[1] : null;
 }
 
-/** Can this copy replace itself? Only release builds whose folder we can write. */
-function selfUpdateBlocker({ usingBundle, appPath }) {
+/** Can this copy replace itself? Only release builds whose folder we can write, and only if macOS
+ *  lets this app change its own bundle (App Management, macOS 13+). `probe` is for tests. */
+function selfUpdateBlocker({ usingBundle, appPath, probe = bundleWritable }) {
   if (!usingBundle) return "This copy runs from your project folder; update it with git pull and restart.";
   if (!appPath) return "Not running from an app bundle.";
   try { fs.accessSync(path.dirname(appPath), fs.constants.W_OK); } catch {
     return `Codeviz can't write to ${path.dirname(appPath)}.`;
   }
   if (appPath.includes("/AppTranslocation/")) return "macOS is running Codeviz from a temporary location; move it to Applications first.";
+  if (!probe(appPath)) {
+    return "macOS isn't letting Codeviz replace itself. Allow it in System Settings → Privacy & Security → App Management, or download the update.";
+  }
   return null;
 }
 
-/** Shell script run detached after the app quits: swap bundles (rolling back on failure), relaunch. */
-function installScript({ pid, appPath, newAppPath, logPath }) {
+// Write and remove a probe file inside the bundle: fails with EPERM when App Management blocks it.
+function bundleWritable(appPath) {
+  const f = path.join(appPath, "Contents", ".codeviz-update-probe");
+  try { fs.writeFileSync(f, ""); fs.unlinkSync(f); return true; } catch { return false; }
+}
+
+/** Shell script run detached after the app quits (D-045). The live app is never removed until the new
+ *  copy is complete and verified next to it: stage → verify → two renames (rollback if the second
+ *  fails). Whatever happens, it relaunches a working copy and records the outcome in `statusPath`
+ *  for the next start to report. */
+function installScript({ pid, appPath, newAppPath, logPath, statusPath, version = "", workDir = null }) {
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   return `#!/bin/sh
 exec >> ${q(logPath)} 2>&1
-echo "$(date) update: waiting for pid ${pid}"
+say() { echo "$(date) update: $*"; }
+status() { printf '{"result": "%s", "version": %s, "reason": "%s"}\\n' "$1" ${q(JSON.stringify(String(version)))} "$2" > ${q(statusPath)}; }
+say "waiting for pid ${pid}"
 i=0; while kill -0 ${pid} 2>/dev/null && [ $i -lt 120 ]; do sleep 0.5; i=$((i+1)); done
-APP=${q(appPath)}; NEW=${q(newAppPath)}
-rm -rf "$APP.old"
-if mv "$APP" "$APP.old" && ditto "$NEW" "$APP"; then
-  rm -rf "$APP.old"; echo "$(date) update: installed"
+APP=${q(appPath)}; NEW=${q(newAppPath)}; STAGE="$APP.new"; OLD="$APP.old"
+rm -rf "$STAGE" 2>/dev/null
+[ -d "$OLD" ] && [ -d "$APP/Contents/MacOS" ] && rm -rf "$OLD" 2>/dev/null
+if ! ditto "$NEW" "$STAGE"; then
+  say "failed: couldn't copy the new version next to the app"; status failed "couldn't copy the new version next to the app"
+elif ! codesign --verify --deep --strict "$STAGE" 2>/dev/null; then
+  say "failed: the downloaded app's signature didn't verify"; status failed "the downloaded app's signature didn't verify"
+elif ! mv "$APP" "$OLD"; then
+  say "failed: macOS didn't allow replacing the app (App Management?)"; status failed "macOS didn't allow replacing the app"
+elif ! mv "$STAGE" "$APP"; then
+  say "failed: swap failed, restoring"; mv "$OLD" "$APP"; status failed "couldn't move the new version into place"
 else
-  echo "$(date) update: failed, restoring"; rm -rf "$APP"; mv "$APP.old" "$APP"
+  say "installed"; status installed ""
+  rm -rf "$OLD" 2>/dev/null || say "couldn't remove the old copy (removed on next start)"
 fi
+rm -rf "$STAGE" 2>/dev/null
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-rm -rf ${q(path.dirname(newAppPath))}
-open "$APP"
+${workDir ? `rm -rf ${q(workDir)}` : `rm -rf ${q(path.dirname(newAppPath))}`}
+if [ -d "$APP/Contents/MacOS" ]; then open "$APP"; elif [ -d "$OLD/Contents/MacOS" ]; then mv "$OLD" "$APP" && open "$APP"; fi
 `;
 }
 
+/** The last install's outcome ({result, version, reason}) once, then forgotten. */
+function takeStatus(statusPath) {
+  try {
+    const s = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+    fs.unlinkSync(statusPath);
+    return s;
+  } catch { return null; }
+}
+
 module.exports = { REPO, RELEASES_URL, parseVersion, isNewer, pickAsset, summarize, checkLatest, download,
-  appBundlePath, selfUpdateBlocker, installScript };
+  appBundlePath, selfUpdateBlocker, bundleWritable, installScript, takeStatus };

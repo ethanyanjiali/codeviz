@@ -975,3 +975,19 @@ body.walking .zoom { left: calc(16px + 460px + 16px); }
 .msg-access .acc.ok::before { content: "✓ "; color: var(--ok, #2f9e6b); }
 .msg-access .acc.gap { border-color: color-mix(in srgb, #d97706 45%, transparent); }
 .msg-access .acc.gap::before { content: "! "; color: #d97706; font-weight: 600; }
+.msg-access .acc.avail { color: var(--text-3, var(--text-2)); }
+.msg-access .acc-why { flex-basis: 100%; font-size: 11px; color: var(--text-2); }
+/* Source access for dev-box codebases (D-044) */
+.cp-access { display: flex; flex-direction: column; gap: 6px; padding: 8px 14px 10px; border-bottom: 1px solid var(--line); }
+.ca-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+.ca-row .ca-text { flex: 1; min-width: 0; line-height: 1.4; }
+.ca-row .ca-text b { color: var(--text); font-weight: 600; }
+.ca-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-3, #888); }
+.ca-row.ok .ca-dot { background: var(--ok, #2f9e6b); }
+.ca-row.gap .ca-dot { background: #d97706; }
+.ca-row .btn { flex: none; }
+.ca-consent { font-size: 12px; color: var(--text-2); padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--text) 3%, transparent); }
+.ca-consent p { margin: 0 0 6px; line-height: 1.45; }
+.ca-consent b { color: var(--text); }
+.ca-consent .ca-sel { width: 100%; margin: 2px 0 8px; }
+.ca-btns { display: flex; justify-content: flex-end; gap: 6px; }
