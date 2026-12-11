@@ -337,3 +337,19 @@ def test_scoped_mcp_server_logs_start_and_reads(tmp_path, mini_repo, monkeypatch
     mcp_server.main(lambda: gw, io.StringIO("\n".join(json.dumps(m) for m in msgs) + "\n"), out)
     recs = [json.loads(x) for x in log.read_text().splitlines()]
     assert recs[0] == {"event": "started"} and recs[1]["key"] == "mini" and recs[1]["hit"] is True
+
+
+def test_comparison_chat_saves_the_turn_id_on_both_messages(tmp_path, mini_repo, canned, monkeypatch):
+    """D-046: the client recovers a reply after a lost job by its turn id, so identical questions
+    in earlier turns can't be mistaken for the current one."""
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, reply="ok")
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake, lambda b: None)
+    cid = rec["meta"]["id"]
+    for t in ("turn-1", "turn-2"):
+        wait(mac, mac.post(f"/api/comparisons/{cid}/chat", json={"provider": prov, "message": "same?", "turn": t}).json())
+    msgs = mac.get(f"/api/comparisons/{cid}/chat").json()["messages"]
+    assert [(m["role"], m.get("turn")) for m in msgs] == [("user", "turn-1"), ("assistant", "turn-1"),
+                                                          ("user", "turn-2"), ("assistant", "turn-2")]
+    assert all("turn" not in str(h) for c in fake.calls if c.get("op") == "chat" for h in c.get("history", []))
+    wait(mac, mac.post(f"/api/comparisons/{cid}/chat", json={"provider": prov, "message": "old client"}).json())
+    assert "turn" not in mac.get(f"/api/comparisons/{cid}/chat").json()["messages"][-1]      # optional field

@@ -6,6 +6,25 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-046 · 2026-12-10 · Job polling stays on the job's machine; comparison chat recovers saved replies
+
+**Bug (0.10.3):** comparison chat showed "The backend restarted, so this job stopped" although the
+answer was saved. `waitJob` polled `api()` without a backend, so each poll went to `state.backend`
+(the machine of whichever codebase is open). Opening the dev-box codebase while an answer was being
+generated (e.g. by clicking one of its citations) sent the polls to the box, which answered 404,
+and a 404 was read as a backend restart. The job kept running on the Mac and saved its reply.
+
+**Decision:**
+- `waitJob` fixes its backend when it starts (`backend ?? state.backend`), for every caller.
+- Comparison chat sends a client `turn` id; the backend stores it on the user and assistant
+  messages (optional; older clients and saved chats have none). If a job's status is lost, the
+  chat reloads the saved conversation and shows the reply carrying that turn id; an earlier answer
+  to the same question can't match. If it isn't there, it says the progress was lost and offers
+  *Ask again* for the pending question, keeping the history.
+- **Tested:** `tests/test_remote_code.py` (turn ids stored per message) and the three regression
+  cases from the report in a browser (saved-then-404 → no extra model call; 404 before saving →
+  retry offered; identical earlier questions → current turn matched).
+
 ## D-045 · 2026-12-10 · In-app updates never remove the live app before the new one is in place
 
 **Problem:** an in-app update quit Codeviz and never relaunched it; the Dock icon turned generic. The
