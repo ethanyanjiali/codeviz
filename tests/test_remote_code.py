@@ -3,6 +3,7 @@
 import io
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from codeviz import mcp_server, remote_code
@@ -19,18 +20,39 @@ from tests.test_compare import _comparison, _extension
 
 
 class FakeGateway:
-    """Stands in for the desktop app's gateway: forwards /v1/codebases/<machine>/<rid>/... to the
-    box backend's /api/kb/v1/codebases/<rid>/... (only the machines it lists as shared)."""
+    """Stands in for the desktop app's gateway, with its rules (desktop/main.js + grants.js):
+    /v1/health lists shared connections, /v1/access lists every connection plus this scope's grants,
+    and /v1/codebases/<machine>/<rid>/... reaches an unshared box only through a matching grant."""
     gateway = True
 
-    def __init__(self, box: TestClient | None, machines: list[dict], has_tool=True):
+    def __init__(self, box: TestClient | None, machines: list[dict], has_tool=True, grants=None, has_access=True):
         self.box, self.machines, self.has_tool, self.calls = box, machines, has_tool, []
+        self.grants = grants if grants is not None else []      # [{scope, machine, repo, ops}]
+        self.has_access = has_access
 
-    def _fwd(self, method, path, body=None):
-        self.calls.append((method, path))
+    def _fwd(self, method, path, body=None, headers=None):
+        self.calls.append((method, path, dict(headers or {})))
         if path == "/v1/health":
-            return {"ok": True, "machines": [{"id": "local", "state": "connected"}, *self.machines]}
+            shared = [m for m in self.machines if m.get("shared", True)]
+            return {"ok": True, "machines": [{"id": "local", "state": "connected"}, *shared]}
+        if path.startswith("/v1/access"):
+            if not self.has_access:
+                raise ToolError("Not a Codeviz agent API path")
+            scope = path.partition("scope=")[2]
+            return {"connections": [{"shared": True, **m} for m in self.machines],
+                    "grants": [g for g in self.grants if g["scope"] == scope]}
         _, _, _, machine, rid, rest = path.split("/", 5)
+        m = next((x for x in self.machines if x["id"] == machine), None)
+        if m is None:
+            raise ToolError(f"Unknown machine '{machine}'")
+        if not m.get("shared", True):
+            scope, tool = (headers or {}).get("X-Codeviz-Grant"), (body or {}).get("name")
+            ok = rest == "tool" and any(g["scope"] == scope and g["machine"] == machine and g["repo"] == rid
+                                        and tool in g["ops"] for g in self.grants)
+            if not ok:
+                raise ToolError(f"{machine} isn't shared with tools")
+        if m.get("state") != "connected":
+            raise ToolError(f"{machine} isn't connected")
         if not self.has_tool and rest.startswith("tool"):
             raise ToolError("Not a Codeviz agent API path")
         url = f"/api/kb/v1/codebases/{rid}/{rest}"
@@ -39,14 +61,17 @@ class FakeGateway:
             raise ToolError(r.json().get("detail") or str(r.status_code))
         return r.json()
 
-    def get(self, path, **kw):
-        return self._fwd("GET", path)
+    def get(self, path, headers=None, **kw):
+        return self._fwd("GET", path, headers=headers)
 
-    def post(self, path, body, **kw):
-        return self._fwd("POST", path, body)
+    def post(self, path, body, headers=None, **kw):
+        return self._fwd("POST", path, body, headers=headers)
 
     def close(self):
         pass
+
+    def code_calls(self):
+        return [c for c in self.calls if c[1].startswith("/v1/codebases/")]
 
     @staticmethod
     def split(cid):
@@ -102,8 +127,8 @@ def test_chat_searches_and_reads_both_codebases_when_the_box_is_shared(tmp_path,
     assert "engine.py" in out[0]
     assert "ext_accel/backend.py:4" in out[1] and "ext_accel/backend.py [1-" in out[2]   # read on the box
     assert "AccelBackend" in out[3] and "backend.py" in out[3]
-    assert any(p.endswith("/tool") for _, p in gws[-1].calls)
-    assert last["access"] == {"mini": "local", "ext": "remote"}
+    assert any(p.endswith("/tool") for _, p, _h in gws[-1].calls)
+    assert last["access"] == {"mini": "local", "ext": "read"}          # a source read actually happened
 
 
 def test_offline_or_unshared_box_is_named_as_a_gap(tmp_path, mini_repo, canned, monkeypatch):
@@ -115,10 +140,13 @@ def test_offline_or_unshared_box_is_named_as_a_gap(tmp_path, mini_repo, canned, 
     call = fake.calls[-1]
     assert call["specs"]["search"]["properties"]["codebase"]["enum"] == ["mini"]        # no tools for the box
     assert "ext = " in call["system"] and "CAN'T be read now (devbox is offline" in call["system"]
-    assert last["access"]["ext"].startswith("unavailable: devbox is offline")
-    state["machines"] = []                                                               # sharing turned off
+    assert last["access"]["ext"].startswith("blocked: devbox is offline")
+    state["machines"][0] = {"id": "devbox", "state": "connected", "shared": False}       # sharing turned off
     last = _ask(mac, rec, prov)
-    assert "isn't shared with tools" in last["access"]["ext"]
+    assert last["access"]["ext"].startswith("blocked:") and "isn't allowed for this comparison" in last["access"]["ext"]
+    state["machines"].clear()                                                            # connection removed
+    last = _ask(mac, rec, prov)
+    assert "no longer exists" in last["access"]["ext"]
 
 
 def test_no_desktop_app_means_no_remote_access(tmp_path, mini_repo, canned, monkeypatch):
@@ -131,7 +159,7 @@ def test_older_box_without_tool_endpoint_falls_back(tmp_path, mini_repo):
     from codeviz.indexer import analyze_repo
     box = TestClient(create_app(Store(tmp_path / "box"), JobManager(), tmp_path / "bc"))
     rid = wait(box, box.post("/api/repos", json={"source": str(mini_repo)}).json())["repo_id"]
-    t = remote_code.RemoteRepoTools(FakeGateway(box, [], has_tool=False), "devbox", rid)
+    t = remote_code.RemoteRepoTools(FakeGateway(box, [{"id": "devbox", "state": "connected"}], has_tool=False), "devbox", rid)
     assert "engine.py" in t.run("read_file", {"path": "src/mini/engine.py", "start_line": 1, "end_line": 5})
     assert "literal search" in t.run("search", {"pattern": "Engine", "path": ""})
     assert "older Codeviz" in t.run("list_dir", {"path": ""})
@@ -187,3 +215,125 @@ def test_scoped_mcp_server_offers_only_read_tools_for_scoped_codebases(tmp_path,
     assert "engine.py" in res[1]["result"]["content"][0]["text"]
     assert res[2]["result"]["isError"] and "Unknown codebase" in res[2]["result"]["content"][0]["text"]
     assert res[3]["result"]["isError"]
+
+
+# ---- D-044: source access before the chat, per-comparison grants, what actually ran
+
+def _access(mac, rec, prov):
+    return {m["key"]: m for m in mac.post(f"/api/comparisons/{rec['meta']['id']}/access", json={"provider": prov}).json()["members"]}
+
+
+def test_unshared_box_needs_a_grant_then_the_same_question_reads_both_sides(tmp_path, mini_repo, canned, monkeypatch):
+    """Acceptance: sharing off → the gap is shown before chatting and no remote code calls happen;
+    after a per-comparison grant the same question reads the box (scoped by X-Codeviz-Grant)."""
+    script = [("search", {"codebase": "ext", "pattern": "class AccelBackend", "path": ""}),
+              ("read_file", {"codebase": "ext", "path": "ext_accel/backend.py", "start_line": 1, "end_line": 10})]
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, tool_script=script, reply="ok")
+    gw = {}
+
+    def factory(box):
+        gw.setdefault("g", FakeGateway(box, [{"id": "devbox", "state": "connected", "shared": False}]))
+        return gw["g"]
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake, factory)
+    cid = rec["meta"]["id"]
+    acc = _access(mac, rec, prov)
+    assert acc["mini"]["status"] == "local"
+    assert acc["ext"]["status"] == "needs_grant" and acc["ext"]["action"] == "allow"
+    fake.tool_script = []                                                # it has no box tools yet
+    last = _ask(mac, rec, prov)
+    assert last["access"]["ext"].startswith("blocked:")
+    assert gw["g"].code_calls() == []                                    # no remote code calls before approval
+    box_rid = acc["ext"]["repo"]
+    gw["g"].grants.append({"scope": cid, "machine": "devbox", "repo": box_rid, "ops": remote_code.TOOL_NAMES})
+    acc = _access(mac, rec, prov)
+    assert acc["ext"]["status"] == "available" and acc["ext"]["via"] == "grant"
+    fake.tool_script = script
+    last = _ask(mac, rec, prov)
+    assert last["access"]["ext"] == "read"
+    calls = gw["g"].code_calls()
+    assert calls and all(h.get("X-Codeviz-Grant") == cid for _, _, h in calls)
+    # The grant is bound to this repo and comparison: another repo or scope is refused at the gateway.
+    other = remote_code.RemoteRepoTools(gw["g"], "devbox", "some-other-repo", grant=cid)
+    with pytest.raises(ValueError, match="isn't shared"):
+        other.run("search", {"pattern": "x", "path": ""})
+    wrong_scope = remote_code.RemoteRepoTools(gw["g"], "devbox", box_rid, grant="cmp-000000000000")
+    with pytest.raises(ValueError, match="isn't shared"):
+        wrong_scope.run("search", {"pattern": "x", "path": ""})
+
+
+def test_each_gap_gets_its_own_remedy(tmp_path, mini_repo, canned, monkeypatch):
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, reply="ok")
+    state = {"machines": [{"id": "devbox", "state": "offline"}], "gw": True}
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake,
+                                 lambda b: FakeGateway(b, state["machines"]) if state["gw"] else None)
+    assert _access(mac, rec, prov)["ext"]["action"] == "connect"
+    state["machines"].clear()
+    assert _access(mac, rec, prov)["ext"]["action"] == "relink"
+    state["gw"] = False
+    assert _access(mac, rec, prov)["ext"]["status"] == "no_desktop"
+    state["gw"] = True
+    unsupported = {"kind": "plugin", "model": "default", "plugin": "x"}
+    monkeypatch.setattr("codeviz.compare.remote_mode", lambda p: None)
+    monkeypatch.setattr("codeviz.server.remote_mode", lambda p: None)
+    a = _access(mac, rec, prov)["ext"]
+    assert a["status"] == "provider" and a["action"] == "switch_provider"
+    assert unsupported
+
+
+def test_relink_points_a_codebase_at_a_new_connection(tmp_path, mini_repo, canned, monkeypatch):
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, reply="ok")
+    machines = [{"id": "devbox-2", "state": "connected"}]               # re-added under a new id
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake, lambda b: FakeGateway(b, machines))
+    cid = rec["meta"]["id"]
+    assert _access(mac, rec, prov)["ext"]["status"] == "stale"
+    assert mac.post(f"/api/comparisons/{cid}/relink", json={"key": "mini", "backend": "devbox-2"}).status_code == 400
+    assert mac.post(f"/api/comparisons/{cid}/relink", json={"key": "ext", "backend": "devbox-2", "host": "box2"}).json()["ok"]
+    a = _access(mac, rec, prov)["ext"]
+    assert a["status"] == "available" and a["backend"] == "devbox-2"
+    assert mac.get(f"/api/comparisons/{cid}").json()["result"] == rec["result"]   # the matrix is kept
+
+
+def test_older_desktop_without_access_endpoint_still_works(tmp_path, mini_repo, canned, monkeypatch):
+    fake = FakeProvider({**canned, "Comparison": _comparison().model_dump()}, reply="ok")
+    mac, box, rec, prov = _setup(tmp_path, mini_repo, canned, monkeypatch, fake,
+                                 lambda b: FakeGateway(b, [{"id": "devbox", "state": "connected"}], has_access=False))
+    assert _access(mac, rec, prov)["ext"]["status"] == "available"
+    assert _ask(mac, rec, prov)["access"]["ext"] == "unused"               # allowed, but the agent didn't read it
+
+
+def test_turn_access_never_claims_a_read_without_one():
+    class T:
+        def __init__(self, usage):
+            self.usage = usage
+    keys, ext = ["a", "b"], {"b"}
+    ta = remote_code.turn_access
+    assert ta(keys, ext, {"b": T([])}, {}) == {"a": "local", "b": "unused"}
+    assert ta(keys, ext, {"b": T([{"tool": "list_dir", "ok": True, "hit": False}])}, {})["b"].startswith("failed:")
+    assert ta(keys, ext, {"b": T([{"tool": "search", "ok": False, "error": "devbox isn't connected"}])}, {})["b"] == \
+        "failed: devbox isn't connected"
+    assert ta(keys, ext, {"b": T([{"tool": "read_file", "ok": True, "hit": True}])}, {})["b"] == "read"
+    assert ta(keys, ext, {}, {"b": "devbox is offline"})["b"] == "blocked: devbox is offline"
+    # CLI agents: the MCP server logs what ran; no "started" record = it never loaded.
+    assert "MCP server didn't load" in ta(keys, ext, {"b": T([])}, {}, usage=[], mcp_started=False)["b"]
+    assert ta(keys, ext, {"b": T([])}, {}, usage=[{"event": "started"}, {"key": "b", "tool": "search", "ok": True, "hit": True}],
+              mcp_started=True)["b"] == "read"
+    assert remote_code.is_source("search", "No matches.") is False
+    assert remote_code.is_source("read_file", "x.py [1-5 of 9]\n1 a") is True
+
+
+def test_scoped_mcp_server_logs_start_and_reads(tmp_path, mini_repo, monkeypatch):
+    box = TestClient(create_app(Store(tmp_path / "box"), JobManager(), tmp_path / "bc"))
+    rid = wait(box, box.post("/api/repos", json={"source": str(mini_repo)}).json())["repo_id"]
+    log = tmp_path / "usage.jsonl"
+    spec = remote_code.scoped_mcp({"mini": f"devbox/{rid}"}, grant="cmp-abc", usage_file=str(log))
+    assert spec["env"]["CODEVIZ_MCP_GRANT"] == "cmp-abc" and spec["env"]["CODEVIZ_MCP_USAGE"] == str(log)
+    for k, v in spec["env"].items():
+        monkeypatch.setenv(k, v)
+    gw = FakeGateway(box, [{"id": "devbox", "state": "connected", "shared": False}],
+                     grants=[{"scope": "cmp-abc", "machine": "devbox", "repo": rid, "ops": remote_code.TOOL_NAMES}])
+    msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search", "arguments": {"codebase": "mini", "pattern": "Engine", "path": ""}}}]
+    out = io.StringIO()
+    mcp_server.main(lambda: gw, io.StringIO("\n".join(json.dumps(m) for m in msgs) + "\n"), out)
+    recs = [json.loads(x) for x in log.read_text().splitlines()]
+    assert recs[0] == {"event": "started"} and recs[1]["key"] == "mini" and recs[1]["hit"] is True

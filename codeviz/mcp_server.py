@@ -159,8 +159,9 @@ class Client:
             self.child.terminate()
 
     # -------------------------------------------------------------- transport
-    def _req(self, method: str, path: str, body: dict | None = None, timeout: float = 60):
-        headers = {"Content-Type": "application/json"}
+    def _req(self, method: str, path: str, body: dict | None = None, timeout: float = 60,
+             headers: dict | None = None):
+        headers = {"Content-Type": "application/json", **(headers or {})}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         data = json.dumps(body).encode() if body is not None else None
@@ -324,10 +325,26 @@ def run_scoped(c: Client, sc: dict[str, str], name: str, args: dict) -> str:
     if not c.gateway:
         raise ToolError("The Codeviz desktop app isn't running, so this codebase can't be reached.")
     machine, rid = c.split(sc[key])
+    t = RemoteRepoTools(c, machine, rid, grant=os.environ.get("CODEVIZ_MCP_GRANT") or None)
     try:
-        return RemoteRepoTools(c, machine, rid).run(name, {k: v for k, v in args.items() if k != "codebase"})
+        return t.run(name, {k: v for k, v in args.items() if k != "codebase"})
     except ValueError as e:
         raise ToolError(str(e)) from e
+    finally:
+        for u in t.usage:                              # what actually ran, for the chat's access tags (D-044)
+            usage_log({"key": key, **u})
+
+
+def usage_log(rec: dict) -> None:
+    """Scoped mode: append one JSON line to CODEVIZ_MCP_USAGE (the backend reads it after the turn)."""
+    p = os.environ.get("CODEVIZ_MCP_USAGE")
+    if not p:
+        return
+    try:
+        with open(p, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------------ JSON-RPC loop
@@ -337,6 +354,8 @@ def handle(c_factory, msg: dict, state: dict) -> dict | None:
     if mid is None:
         return None                                   # notification
     if method == "initialize":
+        if scope():
+            usage_log({"event": "started"})           # proves the CLI agent loaded this server (D-044)
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": (msg.get("params") or {}).get("protocolVersion") or PROTOCOL,
             "capabilities": {"tools": {}},

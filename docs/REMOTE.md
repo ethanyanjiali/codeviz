@@ -72,10 +72,14 @@ Deep links name the machine: `codeviz://open?source=<folder on the box>&backend=
 
 A comparison made on your Mac can include codebases on a box. The matrix is built from the box's
 saved diagram (a snapshot). When you ask the comparison chat a question, though, it reads the box's
-real code through the connection, if the box is **connected** and **"Let tools on this Mac query
-this box"** is on for it (Settings → Connections). Each answer shows which codebases it read in
-source. If the box is offline or not shared, the answer names it and marks what it couldn't verify.
-This works with API providers, Claude Code and Codex (D-043).
+real code through the connection when the box is **connected** and either **"Let tools on this Mac
+query this box"** is on for it (Settings → Connections) or you **allowed this comparison** to read
+that codebase (D-044). The chat panel shows each codebase's source access before you ask, with the
+fix when one is needed: *Allow comparison chat* (read-only: search, folder listing, symbols, file
+reads, for that codebase and comparison only; revocable), *Connect*, *Re-link connection* (the
+connection was removed and re-added) or *Switch provider*. Each answer then shows what actually
+happened per codebase: read on the dev box, available but not read, read failed, or not read. This
+works with API providers, Claude Code and Codex (D-043).
 
 ## Comparing with code from your Mac
 

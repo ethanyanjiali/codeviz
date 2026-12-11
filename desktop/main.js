@@ -22,6 +22,7 @@ const os = require("node:os");
 const path = require("node:path");
 const updater = require("./updater");
 const remote = require("./remote");
+const grants = require("./grants");
 
 // Where the Python backend comes from (D-020), in order:
 //   1. $CODEVIZ_PROJECT
@@ -237,6 +238,9 @@ function writeDiscovery(extra) {
 // changes or deletes. `/tool` runs the read-only repo tools (D-043; never the shell tool). Codebases on a dev box are reachable only while it is connected AND the user
 // switched on "Let tools on this Mac query this box" for that connection.
 const AGENT_TOKEN = path.join(DATA_DIR, "agent-token");
+// Per-comparison read-only grants for unshared connections (D-044, desktop/grants.js).
+const GRANTS_FILE = path.join(DATA_DIR, "source-grants.json");
+const UPDATE_STATUS = path.join(DATA_DIR, "update-status.json");   // written by the install script (D-045)
 let gatewayUrl = null;
 
 function agentToken({ rotate = false } = {}) {
@@ -253,12 +257,20 @@ function gatewayMachines() {
       state: remoteSessions.get(c.id)?.state || "offline" }))];
 }
 
+// Every connection (shared or not) and this scope's grants — for the comparison chat's access check.
+function gatewayAccess(scope) {
+  return { connections: readConns().map((c) => ({ id: c.id, label: c.name || c.host, host: c.host, shared: !!c.share_with_tools,
+    state: remoteSessions.get(c.id)?.state || "offline" })),
+  grants: scope ? grants.list(GRANTS_FILE, scope).map((g) => ({ machine: g.machine, repo: g.repo, ops: g.ops })) : [] };
+}
+
 // Where to send a knowledge-API call for `machine`: {base, headers} or an error object.
-function gatewayTarget(machine) {
+// `call` = {scope, repo, op, tool}: an unshared connection is reachable only through a grant (D-044).
+function gatewayTarget(machine, call = {}) {
   if (machine === "local") return baseUrl ? { base: baseUrl, headers: {} } : { status: 503, error: "Codeviz is starting" };
   const c = readConns().find((x) => x.id === machine);
   if (!c) return { status: 404, error: `Unknown machine '${machine}'` };
-  if (!c.share_with_tools) return { status: 403, error: `${c.name || c.host} isn't shared with tools`, hint: "Turn on \"Let tools on this Mac query this box\" for it in Codeviz → Settings → Connections." };
+  if (!c.share_with_tools && !grants.allows(grants.load(GRANTS_FILE), { machine, ...call })) return { status: 403, error: `${c.name || c.host} isn't shared with tools`, hint: "Turn on \"Let tools on this Mac query this box\" for it in Codeviz → Settings → Connections." };
   const s = remoteSessions.get(machine);
   if (s?.state !== "connected" || !s.conn) return { status: 503, error: `${c.name || c.host} isn't connected`, hint: "Connect it in Codeviz first." };
   return { base: s.conn.url, headers: { "X-Codeviz-Token": s.conn.token } };
@@ -272,8 +284,8 @@ async function gatewayHandle(req, res) {
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return fail(401, "Missing or wrong Codeviz agent token");
   const u = new URL(req.url, "http://gateway");
   const body = await new Promise((resolve) => { const chunks = []; req.on("data", (d) => chunks.push(d)); req.on("end", () => resolve(Buffer.concat(chunks))); });
-  const fwd = async (machine, apiPath) => {
-    const t = gatewayTarget(machine);
+  const fwd = async (machine, apiPath, call = {}) => {
+    const t = gatewayTarget(machine, call);
     if (t.error) return { status: t.status, json: { detail: t.error, error_info: { kind: "gateway", title: t.error, hint: t.hint || "" } } };
     const r = await fetch(t.base + apiPath, { method: req.method, headers: { "Content-Type": "application/json", ...t.headers },
       body: ["GET", "HEAD"].includes(req.method) ? undefined : body });
@@ -281,6 +293,7 @@ async function gatewayHandle(req, res) {
   };
   try {
     if (u.pathname === "/v1/health") return send(200, { ok: true, app: "codeviz", gateway: 1, machines: gatewayMachines() });
+    if (u.pathname === "/v1/access" && req.method === "GET") return send(200, gatewayAccess(u.searchParams.get("scope") || ""));
     if (u.pathname === "/v1/codebases" && req.method === "GET") {
       const machines = gatewayMachines(), all = [];
       for (const m of machines.filter((x) => x.state === "connected")) {
@@ -292,7 +305,10 @@ async function gatewayHandle(req, res) {
     let m = /^\/v1\/codebases\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)(\/(?:overview|component|ask|walkthrough|walkthroughs|search|file|symbols|tool))$/.exec(u.pathname);
     if (m) {
       if (req.method !== (["/ask", "/walkthrough", "/tool"].includes(m[3]) ? "POST" : "GET")) return fail(405, `${req.method} isn't allowed here`);
-      const r = await fwd(m[1], `/api/kb/v1/codebases/${m[2]}${m[3]}${u.search}`);
+      let tool = null;
+      if (m[3] === "/tool") { try { tool = JSON.parse(body.toString() || "{}").name; } catch { /* not a grant call */ } }
+      const call = { scope: String(req.headers["x-codeviz-grant"] || ""), repo: m[2], op: m[3], tool };
+      const r = await fwd(m[1], `/api/kb/v1/codebases/${m[2]}${m[3]}${u.search}`, call);
       return send(r.status, r.json);
     }
     m = /^\/v1\/jobs\/([A-Za-z0-9-]+)\/([A-Za-z0-9]+)$/.exec(u.pathname);
@@ -772,6 +788,19 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   // Settings → Integrations (D-038).
+  // Source grants for a comparison (D-044). Only the app's own page can add or revoke them.
+  ipcMain.handle("codeviz:grant-list", (e, scope) => (fromLocal(e) ? grants.list(GRANTS_FILE, String(scope || "")) : []));
+  ipcMain.handle("codeviz:grant-add", (e, g) => {
+    if (!fromLocal(e)) return null;
+    grants.add(GRANTS_FILE, { scope: g?.scope, machine: g?.machine, repo: g?.repo });
+    dlog(`source grant: ${g?.machine}/${g?.repo} for ${g?.scope}`);
+    return grants.list(GRANTS_FILE, String(g.scope));
+  });
+  ipcMain.handle("codeviz:grant-revoke", (e, g) => {
+    if (!fromLocal(e)) return null;
+    grants.revoke(GRANTS_FILE, { scope: g?.scope, machine: g?.machine, repo: g?.repo });
+    return grants.list(GRANTS_FILE, String(g?.scope || ""));
+  });
   ipcMain.handle("codeviz:integration-info", (e) => (fromLocal(e) ? {
     gateway: gatewayUrl, tokenFile: AGENT_TOKEN, discovery: DISCOVERY, mcp: mcpCommand(), machines: gatewayMachines() } : null));
   ipcMain.handle("codeviz:integration-rotate", (e) => { if (fromLocal(e)) agentToken({ rotate: true }); return true; });
@@ -798,6 +827,19 @@ if (!app.requestSingleInstanceLock()) {
     dlog(`update check: current=${r.current} latest=${r.latest} newer=${r.newer}`);
     return { ...r, ...updateInfo() };
   });
+  // After an in-app update (D-045): say if it failed, and tidy a leftover old copy.
+  const reportUpdate = () => {
+    const st = updater.takeStatus(UPDATE_STATUS);
+    const appPath = updater.appBundlePath(process.execPath);
+    if (appPath && fs.existsSync(`${appPath}.old`)) fs.rm(`${appPath}.old`, { recursive: true, force: true }, () => {});
+    if (!st) return;
+    dlog(`last update: ${st.result} ${st.version} ${st.reason || ""}`);
+    if (st.result !== "failed") return;
+    dialog.showMessageBox(win, { type: "warning", buttons: ["Download from GitHub", "Later"], defaultId: 0,
+      message: `Codeviz ${st.version} couldn't be installed`,
+      detail: `${st.reason}. Codeviz ${app.getVersion()} is still installed and working. You can download the update and install it by hand.` })
+      .then(({ response }) => { if (response === 0) shell.openExternal(updater.RELEASES_URL); });
+  };
   ipcMain.handle("codeviz:update-install", async (e, mode) => {
     const r = await updater.checkLatest({ current: app.getVersion(), arch: process.arch });
     if (!r.newer || !r.asset) throw new Error("No newer release for this Mac");
@@ -819,7 +861,8 @@ if (!app.requestSingleInstanceLock()) {
     if (!fs.existsSync(path.join(newApp, "Contents", "MacOS"))) throw new Error("Downloaded archive has no Codeviz.app");
     const script = path.join(work, "install.sh");
     fs.writeFileSync(script, updater.installScript({ pid: process.pid, appPath: updater.appBundlePath(process.execPath),
-      newAppPath: newApp, logPath: path.join(DATA_DIR, "desktop.log") }), { mode: 0o755 });
+      newAppPath: newApp, logPath: path.join(DATA_DIR, "desktop.log"), statusPath: UPDATE_STATUS, version: r.latest,
+      workDir: work }), { mode: 0o755 });
     dlog(`update ${r.latest}: installing via ${script}`);
     spawn("/bin/sh", [script], { detached: true, stdio: "ignore" }).unref();
     setTimeout(() => { app.isQuitting = true; app.quit(); }, 300);
@@ -844,6 +887,7 @@ if (!app.requestSingleInstanceLock()) {
     if (win) win.loadURL(`${APP_ORIGIN}/${req ? hashFor(req) : ""}`);
     broadcast();
     startGateway().catch((e) => dlog(`agent gateway failed: ${e.message}`));
+    reportUpdate();
   });
 
   app.on("activate", () => { if (!win && baseUrl) { createWindow(); win.loadURL(`${APP_ORIGIN}/`); } });

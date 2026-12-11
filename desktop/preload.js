@@ -1,5 +1,5 @@
 // Marks the page as running inside the desktop app (CSS leaves room for the traffic lights and
-// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.backends` / `.integration` / `.onConnState` / `.retryConnection` / `.importList` / `.importCodebase` / `.update` to the page.
+// makes the top bar a window drag region). Exposes only `codevizDesktop.reveal` / `.chooseFolder` / `.connections` / `.backends` / `.integration` / `.onConnState` / `.retryConnection` / `.importList` / `.importCodebase` / `.update` / `.grants` to the page.
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld("codevizDesktop", {
     connect: (id) => ipcRenderer.invoke("codeviz:backend-connect", String(id)),
     disconnect: (id) => ipcRenderer.invoke("codeviz:backend-disconnect", String(id)),
     onChange: (cb) => ipcRenderer.on("codeviz:backends", (_e, list) => cb(list)),
+  },
+  // Per-comparison read-only source grants for dev-box codebases (D-044).
+  grants: {
+    list: (scope) => ipcRenderer.invoke("codeviz:grant-list", String(scope)),
+    add: (g) => ipcRenderer.invoke("codeviz:grant-add", { scope: String(g.scope), machine: String(g.machine), repo: String(g.repo) }),
+    revoke: (g) => ipcRenderer.invoke("codeviz:grant-revoke", { scope: String(g.scope), machine: String(g.machine), repo: String(g.repo) }),
   },
   // Dev-box windows: copy a codebase from this Mac to the box (D-034).
   importList: () => ipcRenderer.invoke("codeviz:import-list"),

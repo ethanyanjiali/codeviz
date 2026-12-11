@@ -6,6 +6,59 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-045 · 2026-12-10 · In-app updates never remove the live app before the new one is in place
+
+**Problem:** an in-app update quit Codeviz and never relaunched it; the Dock icon turned generic. The
+0.10.x install script did `mv APP APP.old && ditto NEW APP`, and on failure `rm -rf APP; mv APP.old APP`.
+When the first `mv` itself fails (macOS App Management can refuse to move an app bundle, e.g. when an
+ad-hoc-signed 0.10.0 replaces itself), the "rollback" deleted the live app and had nothing to restore.
+
+**Decision:** the script (`desktop/updater.js` `installScript`) now:
+1. copies the new app next to the old one (`Codeviz.app.new`) and verifies its signature (`codesign --verify`);
+2. swaps with two renames, restoring the old one only if *it* was moved;
+3. never deletes the live app; removes the old copy only after a successful swap (or on the next start);
+4. relaunches whichever copy is intact, and writes `update-status.json` so the next start reports a
+   failure ("couldn't be installed … download it") instead of failing silently.
+Before installing, `selfUpdateBlocker` probes whether macOS lets the app write inside its own bundle;
+if not, Settings → Updates downloads the zip instead and explains App Management.
+
+**Tested:** `desktop/test/updater.test.js` runs the real script against throwaway bundles: success,
+a bundle macOS won't let move (`chflags uchg`) → old app untouched and relaunched, and an unsigned
+download → refused before touching anything.
+
+**Caveat:** an update is installed by the *running* version's script, so this protects updates
+from 0.10.3 on. 0.10.2 → 0.10.3 still uses the old script; both are signed by the same team, so App
+Management allows it, but if it fails, download from GitHub.
+
+## D-044 · 2026-12-10 · Source access for comparison chat: shown up front, granted per comparison, reported honestly
+
+**Problem (0.10.2):** a comparison with an unshared dev-box connection opened without saying its
+source was unavailable; the agent searched the Mac's filesystem, then fell back to the matrix. The
+reply tags said "read on its dev box" whenever access was *configured*, even if nothing was read.
+
+**Decision:**
+- **Before chatting**, `POST /api/comparisons/<id>/access` reports each codebase's status with one
+  remedy: `needs_grant` → *Allow comparison chat*, `offline` → *Connect*, `stale` (the saved
+  connection id no longer exists: removed and re-added) → *Re-link connection*
+  (`POST /api/comparisons/<id>/relink`), `provider` → *Switch provider*, `no_desktop`. The chat
+  panel shows this above the conversation, not only in a tooltip or a model reply.
+- **Per-comparison grants** (`desktop/grants.js`): *Allow comparison chat* asks for consent (source
+  excerpts go to the selected provider) and stores `{scope: comparison id, machine, repo, ops}` in
+  `source-grants.json` (0600). The gateway forwards to an unshared connection only `/tool` calls with
+  a read-only tool, for that machine + repo, carrying `X-Codeviz-Grant: <comparison id>`. The
+  connection-wide "Let tools on this Mac query this box" stays separate. Revocable from the panel.
+  Only the app's own page (IPC) can add or revoke grants; the backend just reads them via
+  `GET /v1/access?scope=`.
+- **Same conversation:** access is resolved per turn, so after allowing, *Ask again* resends the last
+  question; no new comparison or reset.
+- **What actually ran:** each reply's tags come from the reads themselves (`remote_code.turn_access`):
+  `read` (source excerpts came back), `unused`, `failed: …`, `blocked: …`. API providers' tool calls
+  are counted in-process; CLI agents' scoped MCP server appends to a per-turn usage file and logs
+  `started` on initialize, so "the MCP server didn't load" is told apart from "not used". Old
+  0.10.2 messages (`remote`) show as "Source available".
+- The prompt tells the agent that dev-box codebases are not on this Mac (no local filesystem searches).
+- Older desktop apps without `/v1/access` fall back to `/v1/health` (shared connections only).
+
 ## D-043 · 2026-12-10 · Comparison chat reads dev-box code through the connection
 **Why:** in a comparison that includes a codebase on a dev box, the chat only had that box's summary
 and the matrix. Questions about behaviour the matrix doesn't cover ("how does each one retry?") got

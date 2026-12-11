@@ -1,7 +1,7 @@
 {
   "name": "codeviz-desktop",
   "productName": "Codeviz",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Desktop shell for codeviz: starts the local backend and shows the UI in a native window.",
   "main": "main.js",
   "private": true,
@@ -20,6 +20,7 @@
       "main.js",
       "preload.js",
       "updater.js",
+      "grants.js",
       "remote.js",
       "splash.html",
       "project.json"

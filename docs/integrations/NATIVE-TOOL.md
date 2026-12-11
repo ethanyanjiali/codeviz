@@ -18,6 +18,7 @@ citations and error states, and works with any of its model providers.
 | Call | Returns |
 |---|---|
 | `GET /v1/health` | `{ok, machines: [{id, label, state}]}` |
+| `GET /v1/access?scope=<comparison id>` | `{connections: [{id, label, host, shared, state}], grants: [{machine, repo, ops}]}` — used by comparison chat to explain source access (D-044) |
 | `GET /v1/codebases` | `{machines, codebases: [{id: "<machine>/<repo>", name, machine_label, files, lines, languages, revision, has_overview, summary}]}` — machines that aren't `connected` list no codebases |
 | `GET /v1/codebases/<machine>/<repo>/overview` | README gist, components (`id, name, tagline, what, interfaces, key_code, packages, has_detail`), links, coverage — instant, from saved diagrams |
 | `GET /v1/codebases/<machine>/<repo>/component?path=<id>[/<id>…]` | one component, its sub-components, where its code lives |
@@ -27,7 +28,7 @@ citations and error states, and works with any of its model providers.
 | `GET /v1/codebases/<machine>/<repo>/search?q=` | `{hits: [{path, line, text}]}` |
 | `GET /v1/codebases/<machine>/<repo>/file?path=&start=&end=` | up to 400 numbered lines |
 | `GET /v1/codebases/<machine>/<repo>/symbols?name=` | definitions with `path:line` |
-| `POST /v1/codebases/<machine>/<repo>/tool` `{"name": "list_dir"\|"read_file"\|"search"\|"find_symbol", "args"}` | `{text}` — Codeviz's read-only repo tools run where the code is (regex `search` with a `path` filter, `list_dir`); used by comparison chat (D-043) |
+| `POST /v1/codebases/<machine>/<repo>/tool` `{"name": "list_dir"\|"read_file"\|"search"\|"find_symbol", "args"}` | `{text}` — Codeviz's read-only repo tools run where the code is (regex `search` with a `path` filter, `list_dir`); used by comparison chat (D-043). An unshared connection accepts it only with `X-Codeviz-Grant: <comparison id>` matching a grant the user made in Codeviz (D-044) |
 
 Errors: `{detail, error_info: {title, hint}}`. For a dev-box machine, 403 = the user hasn't shared it
 with tools (Codeviz → Settings → Connections), 503 = not connected right now. Only these paths and
