@@ -205,5 +205,11 @@ def parse_claude_mcp_list(out: str) -> list[dict]:
     for line in out.splitlines():
         m = MCP_LINE.match(line.strip())
         if m:
-            servers.append({"name": m["name"].strip(), "status": m["status"].strip()})
+            name = m["name"].strip()
+            if name.startswith("claude.ai "):
+                # Connectors from the claude.ai account load only in interactive Claude Code, never
+                # in the headless runs Codeviz uses (checked with plain `claude -p`), D-050.
+                servers.append({"name": name, "status": "claude.ai connector — not available to Codeviz", "usable": False})
+            else:
+                servers.append({"name": name, "status": m["status"].strip()})
     return servers

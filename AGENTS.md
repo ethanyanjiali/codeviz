@@ -114,6 +114,9 @@ grants in `desktop/grants.js`, `/v1/access`, `X-Codeviz-Grant`, what-actually-ra
 (staged, verified swap; never deletes the live app; `update-status.json`).
 v0.10.4 published 2026-12-10: D-046 `waitJob` pins the job's backend; comparison chat turn ids + recovery of saved replies.
 v0.10.5 published 2026-12-10: D-047 history menu lists every comparison conversation (own section).
+After 0.10.5 (unreleased): D-048 export conversations/walkthroughs/diagrams to Atlas (proposed local app intake) or a file.
+D-049 chat panels: no forced scroll while answering, growing inputs, resizable panel width (≤50%).
+D-050 answers store `tools_used` (what ran); MCP-has-no-usable-servers warning; claude.ai connectors flagged.
 Next releases: patch bumps (0.10.6…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).

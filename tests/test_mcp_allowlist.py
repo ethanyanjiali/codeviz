@@ -29,7 +29,7 @@ def test_parse_claude_mcp_list_and_rules():
            "config-writer: /opt/bin/cfg-mcp --rw - ✗ Failed to connect\n")
     assert parse_claude_mcp_list(out) == [
         {"name": "docs-search", "status": "Connected"},
-        {"name": "claude.ai Claude Docs", "status": "Connected"},
+        {"name": "claude.ai Claude Docs", "status": "claude.ai connector — not available to Codeviz", "usable": False},   # D-050
         {"name": "config-writer", "status": "Failed to connect"}]
     assert claude_mcp_rule("claude.ai Claude Docs") == "mcp__claude_ai_Claude_Docs"
     assert mcp_allowlist({}) is None and mcp_allowlist({"mcp_servers": [" a ", ""]}) == ["a"]
@@ -119,6 +119,6 @@ def test_mcp_servers_endpoint(tmp_path, canned):
     c = TestClient(create_app(Store(tmp_path / "data"), JobManager(), tmp_path / "clones",
                               provider_factory=lambda cfg: Lister(canned)))
     got = c.post("/api/mcp-servers", json={"provider": {"kind": "claude_code", "model": "m"}}).json()
-    assert got == {"supported": True, "can_limit": True, "listed": True, "servers": [{"name": "docs", "status": "Connected"}], "ceiling": None}
+    assert got == {"supported": True, "can_limit": True, "listed": True, "servers": [{"name": "docs", "status": "Connected"}], "ceiling": None, "usable": 1}
     api = c.post("/api/mcp-servers", json={"provider": {"kind": "anthropic", "model": "m"}}).json()
     assert api["supported"] is False and api["servers"] == []

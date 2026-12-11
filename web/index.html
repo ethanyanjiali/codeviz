@@ -105,6 +105,7 @@
   <button id="zoomIn" title="Zoom in"><i class="ic" data-ic="plus"></i></button>
   <button id="zoomOut" title="Zoom out"><i class="ic" data-ic="minus"></i></button>
   <button id="zoomFit" title="Fit"><i class="ic" data-ic="fit"></i></button>
+  <button id="zoomExport" title="Export this diagram to Atlas, or as PNG/SVG"><i class="ic" data-ic="export"></i></button>
 </div>
 
 <!-- Center overlay: empty state / generating -->
@@ -345,9 +346,10 @@
   <div id="vExplain" class="pview"></div>
   <div id="vCode" class="pview hidden"></div>
   <div id="vChat" class="pview chat hidden">
-    <div class="ctx"><span id="ctxText"></span><button id="chatPast" class="icon-btn sm" title="Past conversations"><i class="ic" data-ic="history"></i></button><button id="chatReset" class="icon-btn sm" title="New conversation (the current one is kept under Past conversations)"><i class="ic" data-ic="reset"></i></button></div>
+    <div class="ctx"><span id="ctxText"></span><button id="chatExport" class="icon-btn sm" title="Export this conversation to Atlas or a file"><i class="ic" data-ic="export"></i></button><button id="chatPast" class="icon-btn sm" title="Past conversations"><i class="ic" data-ic="history"></i></button><button id="chatReset" class="icon-btn sm" title="New conversation (the current one is kept under Past conversations)"><i class="ic" data-ic="reset"></i></button></div>
     <div id="msgs" class="msgs"></div>
     <div id="chatAbout" class="chat-about hidden"></div>
+    <div id="chatMcpWarn" class="mcp-warn hidden"></div>
     <form id="chatForm" class="composer">
       <textarea id="chatInput" rows="1" placeholder="Ask anything about this part…"></textarea>
       <button id="chatSend" class="send" title="Send"><i class="ic" data-ic="send"></i></button>
@@ -386,9 +388,10 @@
     </div>
     <div id="cpDetails" class="pview"></div>
     <div id="cpChat" class="pview chat hidden">
-      <div class="ctx"><span id="cpCtx"></span><button id="cpPast" class="icon-btn sm" title="Past conversations"><i class="ic" data-ic="history"></i></button><button id="cpReset" class="icon-btn sm" title="New conversation (the current one is kept under Past conversations)"><i class="ic" data-ic="reset"></i></button></div>
+      <div class="ctx"><span id="cpCtx"></span><button id="cpExport" class="icon-btn sm" title="Export this conversation to Atlas or a file"><i class="ic" data-ic="export"></i></button><button id="cpPast" class="icon-btn sm" title="Past conversations"><i class="ic" data-ic="history"></i></button><button id="cpReset" class="icon-btn sm" title="New conversation (the current one is kept under Past conversations)"><i class="ic" data-ic="reset"></i></button></div>
       <div id="cpAccess" class="cp-access hidden"></div>
       <div id="cpMsgs" class="msgs"></div>
+      <div id="cpMcpWarn" class="mcp-warn hidden"></div>
       <form id="cpForm" class="composer">
         <textarea id="cpInput" rows="1" placeholder="Ask how they differ…"></textarea>
         <button class="send" title="Send"><i class="ic" data-ic="send"></i></button>
@@ -425,6 +428,7 @@
   <div id="cvDefs" class="cv-defs glass hidden"></div>
 </section>
 
+<script src="/static/diagram-export.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

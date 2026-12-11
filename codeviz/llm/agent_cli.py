@@ -280,6 +280,9 @@ class CodexProvider(AgentCLIProvider):
             elif t == "item.started" and item.get("type") == "mcp_tool_call":
                 n += 1
                 emit(f"[{n}] {item.get('server', 'mcp')}.{item.get('tool', '?')}({_short(item.get('arguments') or {}, workdir)})")
+            elif t == "item.started" and item.get("type") == "web_search":
+                n += 1                                   # D-050: counted as web use
+                emit(f"[{n}] web_search({_short(item.get('query') or '', workdir)})")
             elif t == "item.completed" and item.get("type") == "agent_message":
                 res.text = item.get("text", "")
             elif t in ("turn.failed", "error"):
