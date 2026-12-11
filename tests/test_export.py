@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -58,6 +59,24 @@ def test_conversation_document_has_provenance_and_questions():
     assert "## How does batching work?" in t and "(https://github.com/o/mini/blob/0123456789abcdef/src/mini/engine.py#L5)" in t
     assert doc["filename"] == "mini-engine.md" and doc["mime"] == "text/markdown"
     assert doc["meta"]["kind"] == "conversation" and doc["meta"]["questions"] == 1
+    assert doc["meta"]["created_at"] is None and doc["meta"]["updated_at"] is None   # no times known
+    assert "> Exported from Codeviz: 20" in t
+
+
+def test_conversation_times_are_iso_with_offset():
+    """D-051: when the conversation happened, so Atlas doesn't have to estimate it."""
+    msgs = [{"role": "user", "content": "q", "at": 1796900000}, {"role": "assistant", "content": "a", "at": 1796900400},
+            {"role": "user", "content": "q2", "at": 1796903600}, {"role": "assistant", "content": "a2", "at": 1796903700}]
+    doc = export.conversation("t", [], msgs, [{"name": "m"}], "conversation", {None: None})
+    m = doc["meta"]
+    assert m["created_at"] == export.iso(1796900000) and m["updated_at"] == export.iso(1796903700)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", m["created_at"])
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", m["exported_at"])
+    assert f"> Conversation: {m['created_at']} → {m['updated_at']}" in doc["text"]
+    old = export.conversation("t", [], [{"role": "user", "content": "q"}], [{"name": "m"}], "conversation",
+                              {None: None}, chat_updated=1796900000)                 # saved before 0.10.7
+    assert old["meta"]["created_at"] is None and old["meta"]["updated_at"] == export.iso(1796900000)
+    assert f"> Conversation: {export.iso(1796900000)}" in old["text"]
 
 
 # ---- export endpoints
@@ -86,6 +105,9 @@ def test_export_codebase_and_component_conversations(tmp_path, mini_repo, canned
     wait(c, c.post(f"/api/repos/{rid}/chat", json={"provider": PROV, "message": "What is this?"}).json())
     doc = c.post("/api/export", json={"kind": "chat", "repo": rid, "path": ""}).json()
     assert doc["title"].endswith(": whole codebase") and "## What is this?" in doc["text"]
+    saved = c.get(f"/api/repos/{rid}/chat", params={"path": ""}).json()["messages"]
+    assert all(isinstance(m.get("at"), float) for m in saved)                       # D-051: per-message time
+    assert doc["meta"]["created_at"] and doc["meta"]["created_at"] <= doc["meta"]["updated_at"]
     assert doc["meta"]["codeviz_url"].startswith("codeviz://open?source=")
     wait(c, c.post(f"/api/repos/{rid}/chat", json={"provider": PROV, "path": "engine", "message": "Why?"}).json())
     doc = c.post("/api/export", json={"kind": "chat", "repo": rid, "path": "engine", "link_backend": "devbox"}).json()
@@ -102,6 +124,7 @@ def test_export_walkthrough(tmp_path, mini_repo, canned):
     doc = c.post("/api/export", json={"kind": "walkthrough", "repo": rid, "wid": rec["meta"]["id"]}).json()
     assert doc["title"].endswith("A generate request") and "**Starts:** POST /generate" in doc["text"]
     assert "\n\n**Starts:** POST /generate\n\n**Ends:**" in doc["text"]          # not merged into one paragraph
+    assert doc["meta"]["created_at"] == export.iso(rec["meta"]["created_at"]) and "> Traced: " in doc["text"]
     assert doc["meta"]["kind"] == "walkthrough"
 
 
@@ -188,6 +211,15 @@ def test_atlas_client_status_and_send(intake):
     item = seen["items"][-1]
     assert item["kind"] == "codeviz-conversation" and item["source"]["app"] == "codeviz" and item["text"] == "# x"
     assert item["source"]["codeviz_url"] == "codeviz://open?source=a" and len(item["idempotencyKey"]) == 64
+    assert "eventDate" not in item                                               # no times given
+    a.send({"title": "T", "filename": "t.md", "mime": "text/markdown", "text": "# y", "kind": "conversation",
+            "meta": {"kind": "conversation", "created_at": "2026-12-10T14:02:11-08:00",
+                     "updated_at": "2026-12-10T15:30:05-08:00", "exported_at": "2026-12-10T22:00:00-08:00"}})
+    item = seen["items"][-1]
+    assert item["eventDate"] == {"value": "2026-12-10T14:02:11-08:00", "basis": "event",
+                                 "evidence": "Codeviz: conversation started at 2026-12-10T14:02:11-08:00"}
+    assert item["documentMetadata"] == {"createdAt": "2026-12-10T14:02:11-08:00", "modifiedAt": "2026-12-10T15:30:05-08:00"}
+    assert item["exportedAt"] == "2026-12-10T22:00:00-08:00"
     a.send({"title": "D", "filename": "d.png", "mime": "image/png", "data": b"\x89PNG", "kind": "diagram"})
     assert base64.b64decode(seen["items"][-1]["contentBase64"]) == b"\x89PNG" and "graph" not in seen["items"][-1]
     assert all(h == "Bearer secret-token" for h in seen["auth"])
@@ -214,3 +246,10 @@ def test_atlas_client_explains_missing_old_or_closed_atlas(intake, tmp_path, mon
         atlas.AtlasClient().status()
     assert e.value.kind == "not_running"
     assert atlas.idempotency_key(b"a", "k", "u") == atlas.idempotency_key(b"a", "k", "u") != atlas.idempotency_key(b"b", "k", "u")
+    one = b"# T\n\n> Exported from Codeviz: 2026-12-10T22:00:01-08:00\n\nbody"
+    two = b"# T\n\n> Exported from Codeviz: 2026-12-10T22:00:09-08:00\n\nbody"
+    assert atlas.idempotency_key(one, "k", "u") == atlas.idempotency_key(two, "k", "u")   # re-send = same item
+    old = atlas.dates({"kind": "conversation", "updated_at": "2026-12-10T15:30:05-08:00"})
+    assert old["eventDate"]["value"] == "2026-12-10T15:30:05-08:00" and "not recorded" in old["eventDate"]["evidence"]
+    assert atlas.dates({"kind": "diagram", "created_at": "2026-12-01T09:00:00+00:00"})["eventDate"]["evidence"] == \
+        "Codeviz: diagram drawn at 2026-12-01T09:00:00+00:00"

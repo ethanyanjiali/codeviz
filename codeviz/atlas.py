@@ -9,7 +9,8 @@ Contract:
   re-read on every request (the user can rotate it in Atlas).
 - `GET  <url>/v1/health` → `{ok, api, graphs: [{id, name, readOnly?}], default_graph?, max_bytes?}`
 - `POST <url>/v1/items` (Bearer token) `{graph?, title, filename, mimeType, text? | contentBase64?,
-  kind, source: {app, url?, ...}, idempotencyKey}` → `{id, graph, status, duplicate?}`
+  kind, source: {app, url?, ...}, eventDate?, documentMetadata?, exportedAt?, idempotencyKey}`
+  → `{id, graph, status, duplicate?}` (dates: see `dates()`, D-051)
 
 `AtlasClient` raises `AtlasError(kind, title, hint)`; kinds: not_installed, not_running,
 no_intake (an Atlas without this API), unauthorized, rejected, too_large.
@@ -21,6 +22,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -103,6 +105,7 @@ class AtlasClient:
                 "kind": f"codeviz-{item.get('kind') or meta.get('kind') or 'export'}",
                 "source": {"app": "codeviz", **{k: v for k, v in meta.items() if k != "app"}},
                 "idempotencyKey": idempotency_key(raw, item.get("kind"), meta.get("codeviz_url"))}
+        body.update(dates(meta))
         if item.get("graph"):
             body["graph"] = item["graph"]
         if item.get("data") is not None:
@@ -112,8 +115,38 @@ class AtlasClient:
         return self._req("POST", "/v1/items", body, timeout=60)
 
 
+_WHAT = {"conversation": "conversation started", "comparison": "comparison conversation started",
+         "walkthrough": "walkthrough traced", "diagram": "diagram drawn"}
+
+
+def dates(meta: dict) -> dict:
+    """D-051: the item's own times so Atlas doesn't have to estimate them. `eventDate` is when the
+    content came about (conversation start — or its last activity when the start isn't known —,
+    walkthrough trace, diagram drawing); `documentMetadata` carries created/modified; `exportedAt`
+    is only when it was sent. All ISO 8601 with a UTC offset."""
+    created, updated, exported = meta.get("created_at"), meta.get("updated_at"), meta.get("exported_at")
+    out: dict = {}
+    when = created or updated
+    if when:
+        what = _WHAT.get(meta.get("kind") or "", "created")
+        if not created and meta.get("kind") in ("conversation", "comparison"):
+            what = "conversation last active (start time not recorded)"
+        out["eventDate"] = {"value": when, "basis": "event", "evidence": f"Codeviz: {what} at {when}"}
+    doc = {k: v for k, v in (("createdAt", created), ("modifiedAt", updated)) if v}
+    if doc:
+        out["documentMetadata"] = doc
+    if exported:
+        out["exportedAt"] = exported
+    return out
+
+
+_EXPORT_LINE = re.compile(rb"^> Exported from Codeviz:[^\n]*\n?", re.M)
+
+
 def idempotency_key(raw: bytes, kind: str | None, url: str | None) -> str:
-    """Same content from the same place = same key, so a double click doesn't make two items."""
+    """Same content from the same place = same key, so a double click doesn't make two items.
+    The "Exported from Codeviz: <time>" line is left out: re-sending unchanged content matches."""
+    raw = _EXPORT_LINE.sub(b"", raw)
     h = hashlib.sha256()
     for part in (kind or "", url or ""):
         h.update(part.encode() + b"\0")

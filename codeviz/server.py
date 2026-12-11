@@ -238,6 +238,16 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 return JSONResponse({"detail": "Not authorized for this Codeviz backend"}, status_code=401)
             return await call_next(request)
 
+    @app.middleware("http")
+    async def revalidate_ui(request: Request, call_next):
+        """The UI's files change with every update. Without cache headers browsers (and the desktop
+        app's web view) may reuse an old stylesheet or script for a while; `no-cache` makes them
+        revalidate each load (cheap: ETag/Last-Modified, all local) (D-049b)."""
+        resp = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
     @app.exception_handler(UserError)
     async def user_error(_request: Request, e: UserError):
         return JSONResponse({"detail": e.title, "error_info": e.to_info()}, status_code=400)
@@ -847,7 +857,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         cfg = provider_cfg(body.provider)
         agent_caps = effective_caps(cfg, body.capabilities)
         turn = {"turn": body.turn[:64]} if body.turn else {}
-        user_msg = {"role": "user", "content": body.message.strip(), **({"row": body.row} if body.row else {}), **turn}
+        user_msg = {"role": "user", "content": body.message.strip(), **({"row": body.row} if body.row else {}), **turn,
+                    "at": time.time()}                # when it was asked (D-051)
         history = [*store.get_comparison_chat(cid)["messages"], user_msg]
         comp = Comparison.model_validate(rec["result"])
 
@@ -868,7 +879,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                                               capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids,
                                               scope=cid)
             used = [k for k, v in agent_caps.items() if v is True]
-            msgs = [*history, {"role": "assistant", "content": reply, **turn, "tools_used": usage.summary(),
+            msgs = [*history, {"role": "assistant", "content": reply, **turn, "tools_used": usage.summary(), "at": time.time(),
                                "model": getattr(provider, "last_model", None) or cfg.model,
                                **({"capabilities": used} if used else {}),
                                **({"access": access} if any(a != "local" for a in access.values()) else {})}]
@@ -909,8 +920,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             level, _, sel = body.path.rpartition("/")
             return export.conversation(title, [f"Conversation about {' › '.join(names) or 'the whole codebase'}"],
                                        rec["messages"], [info], "conversation", {None: base},
-                                       open_url(body.repo, level, sel, body.link_backend) if names
-                                       else open_url(body.repo, backend=body.link_backend))
+                                       chat_updated=(rec.get("meta") or {}).get("updated_at"),
+                                       codeviz_url=
+                                       (open_url(body.repo, level, sel, body.link_backend) if names
+                                        else open_url(body.repo, backend=body.link_backend)))
         if body.kind == "comparison_chat":
             rec = need_comparison(body.cid)
             chat = (store.get_archived_comparison_chat(body.cid, body.archive) if body.archive
@@ -930,7 +943,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 bases[k] = base
             title = "Comparison: " + " vs ".join(i["name"] for i in infos)
             return export.conversation(title, [rec["result"].get("headline", "")], chat["messages"], infos,
-                                       "comparison", bases, None, {"comparison": body.cid})
+                                       "comparison", bases, None, {"comparison": body.cid},
+                                       chat_updated=(chat.get("meta") or {}).get("updated_at"))
         if body.kind == "walkthrough":
             need_walk(body.repo, body.wid)
             rec = store.get_walkthrough(body.repo, body.wid)
@@ -939,7 +953,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             info, base = repo_info(body.repo)
             wt = rec["result"]
             return export.walkthrough_doc(f"{info['name']}: {wt['title']}", walkthrough.markdown(wt, names), info, base,
-                                          open_url(body.repo, backend=body.link_backend), {"walkthrough": body.wid})
+                                          open_url(body.repo, backend=body.link_backend), {"walkthrough": body.wid},
+                                          created=rec["meta"].get("created_at"))
         raise HTTPException(400, "Unknown export kind")
 
     def atlas_client():
@@ -1356,7 +1371,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             view_level = load_level(rec["result"]) if rec else None
         cfg = provider_cfg(body.provider)
         agent_caps = effective_caps(cfg, body.capabilities)
-        user_msg = {"role": "user", "content": body.message.strip()}
+        user_msg = {"role": "user", "content": body.message.strip(), "at": time.time()}   # D-051
         if not chain and body.view:
             user_msg["view"] = body.view              # shown in the UI as "asked while viewing …"
         if body.about:                                # a walkthrough step: its full content goes along
@@ -1383,6 +1398,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             msgs = [*history, {"role": "assistant", "content": reply, "model": model,
                                **({"capabilities": used} if used else {}),   # what was switched on
                                "tools_used": usage.summary(),               # what actually ran
+                               "at": time.time(),                           # when it was answered (D-051)
                                # what the answer was about (D-037): code revision + diagram version
                                **({"revision": rev} if rev else {}),
                                **({"level_at": lvl["meta"].get("created_at")} if lvl else {})}]
