@@ -166,6 +166,8 @@ In a **comparison chat** (D-034) the request also carries `"workdirs": ["/abs/ba
 (`workdir` is still the first). Give your agent read access to all of them if it can (e.g. one
 `--add-dir` per folder); the system prompt names each codebase, its folder and the tag to cite
 code with (`<key>:path:line`). Plugins that ignore `workdirs` still work, reading only the first.
+Codebases on a dev box aren't readable by plugin agents yet (D-043): the prompt marks them as
+unavailable and the answer flags those claims as not verified in source.
 
 Responses:
 

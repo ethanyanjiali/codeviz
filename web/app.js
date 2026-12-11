@@ -2342,7 +2342,11 @@ const cmpMsgHtml = (m) => {
     const row = m.row && cmp.rec.result.rows.find((r) => r.id === m.row);
     return `${row ? `<div class="msg-view">about ${esc(row.role)}</div>` : ""}<div class="msg user">${esc(m.content)}</div>`;
   }
-  return `<div class="msg bot">${md(m.content)}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
+  // D-043: which codebases this answer could read in source (dev-box ones go through the connection).
+  const acc = Object.entries(m.access || {}).filter(([, a]) => a !== "local").map(([k, a]) => a === "remote"
+    ? `<span class="acc ok" title="Read its code on the dev box through the connection">${esc(k)}: read on its dev box</span>`
+    : `<span class="acc gap" title="${esc(a.replace(/^unavailable: /, ""))}">${esc(k)}: not read in source</span>`).join("");
+  return `<div class="msg bot">${md(m.content)}${acc ? `<div class="msg-access">${acc}</div>` : ""}${m.capabilities?.length ? `<div class="msg-caps">used ${esc(m.capabilities.join(" · "))}</div>` : ""}</div>`;
 };
 
 async function loadCmpChat() {

@@ -171,7 +171,8 @@ async function startBackend() {
   dlog(`port=${port} uv=${uvBin} PATH has uv: ${shellPath.split(":").some((d) => fs.existsSync(path.join(d, "uv")))}`);
   const firstRun = USING_BUNDLE && !fs.existsSync(path.join(DATA_DIR, "venv"));
   if (firstRun) setSplash("First launch: setting up Python and packages (a minute or two)…");
-  const env = { ...process.env, PATH: shellPath, CODEVIZ_HOME: DATA_DIR, PYTHONUNBUFFERED: "1" };
+  // CODEVIZ_DISCOVERY: the backend reaches dev-box code through this app's agent gateway (D-043).
+  const env = { ...process.env, PATH: shellPath, CODEVIZ_HOME: DATA_DIR, CODEVIZ_DISCOVERY: DISCOVERY, PYTHONUNBUFFERED: "1" };
   const uvArgs = ["run", "--project", PROJECT_DIR];
   if (USING_BUNDLE) {
     // Never write into the (signed, possibly read-only) app bundle: keep the venv in user data,
@@ -233,7 +234,7 @@ function writeDiscovery(extra) {
 // A loopback HTTP server for other assistants (the `codeviz mcp` server, a knowledge app). It
 // requires the token in <userData>/agent-token (0600; Settings → Integrations can replace it) and
 // only forwards the read-mostly knowledge API (/api/kb/v1/...) and its job polling — nothing that
-// changes or deletes. Codebases on a dev box are reachable only while it is connected AND the user
+// changes or deletes. `/tool` runs the read-only repo tools (D-043; never the shell tool). Codebases on a dev box are reachable only while it is connected AND the user
 // switched on "Let tools on this Mac query this box" for that connection.
 const AGENT_TOKEN = path.join(DATA_DIR, "agent-token");
 let gatewayUrl = null;
@@ -288,9 +289,9 @@ async function gatewayHandle(req, res) {
       }
       return send(200, { machines, codebases: all });
     }
-    let m = /^\/v1\/codebases\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)(\/(?:overview|component|ask|walkthrough|walkthroughs|search|file|symbols))$/.exec(u.pathname);
+    let m = /^\/v1\/codebases\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)(\/(?:overview|component|ask|walkthrough|walkthroughs|search|file|symbols|tool))$/.exec(u.pathname);
     if (m) {
-      if (req.method !== (["/ask", "/walkthrough"].includes(m[3]) ? "POST" : "GET")) return fail(405, `${req.method} isn't allowed here`);
+      if (req.method !== (["/ask", "/walkthrough", "/tool"].includes(m[3]) ? "POST" : "GET")) return fail(405, `${req.method} isn't allowed here`);
       const r = await fwd(m[1], `/api/kb/v1/codebases/${m[2]}${m[3]}${u.search}`);
       return send(r.status, r.json);
     }

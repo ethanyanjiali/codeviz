@@ -106,7 +106,10 @@ Also in 0.10.0: D-039 (repair inherited GIT_CONFIG_*), D-040 Walkthroughs (`code
 Walkthroughs button + step bar; journey / feature tour / change plan; dive into step; MCP `trace_walkthrough`),
 D-041 (Codex `--search` before `exec`), URL-scheme registration only for installed apps,
 D-040c/d walkthrough panel (full height, LEFT side so chat coexists; step context sent to chat via `about`).
-v0.10.1 published 2026-12-10: first signed + notarized release (D-042). Next releases: patch bumps (0.10.2…).
+v0.10.1 published 2026-12-10: first signed + notarized release (D-042).
+v0.10.2 published 2026-12-10: D-043 comparison chat reads dev-box code through the gateway (`codeviz/remote_code.py`,
+`POST /api/kb/v1/codebases/<id>/tool`, gateway `/tool`, scoped `codeviz mcp` via CODEVIZ_MCP_SCOPE for Claude Code/Codex).
+Next releases: patch bumps (0.10.3…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

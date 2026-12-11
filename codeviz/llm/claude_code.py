@@ -33,6 +33,8 @@ MODELS = ["default", "opus", "sonnet", "haiku", "fable"]
 
 
 class ClaudeCodeProvider(Provider):
+    remote_code = "mcp"
+
     def __init__(self, cfg: ProviderConfig):
         super().__init__(cfg)
         self.binary = cfg.extra.get("binary") or shutil.which("claude")
@@ -54,10 +56,12 @@ class ClaudeCodeProvider(Provider):
         except Exception as e:
             raise ProviderError(f"Claude Code output did not match {schema.__name__}: {e}") from e
 
-    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None):
+    def chat(self, system, history, tools, run_tool, emit, workdir=None, max_turns=30, capabilities=None, extra_dirs=None,
+             remote_mcp=None):
         if not workdir:
             raise ProviderError("Claude Code provider needs the repository directory (workdir).")
         c = caps(capabilities)
+        remote_rule = [claude_mcp_rule(remote_mcp["name"])] if remote_mcp else []
         allow = mcp_allowlist(capabilities) if c["mcp"] else None
         names = READ_ONLY_TOOLS + (WEB_TOOLS if c["web"] else []) + (["Bash"] if c["shell"] else [])
         note = (f"\n\n## Tools in this session\nThe repository is at {workdir}. Use Claude Code's "
@@ -71,9 +75,14 @@ class ClaudeCodeProvider(Provider):
             # instead of bypassPermissions, so other servers' tools (e.g. ones that change configs)
             # are refused even though their servers start.
             cmd = self.command(system + note, None, names, workdir, mcp=True, open_perms=False,
-                               allowed=names + [claude_mcp_rule(x) for x in allow])
+                               allowed=names + [claude_mcp_rule(x) for x in allow] + remote_rule)
         else:
-            cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"])
+            cmd = self.command(system + note, None, names, workdir, mcp=c["mcp"], open_perms=c["mcp"] or c["shell"],
+                               allowed=(names + remote_rule) if remote_rule else None)
+        if remote_mcp:                                   # code on other machines, via the gateway (D-043)
+            # With --strict-mcp-config (user MCP off) this is the only server that loads.
+            cmd += ["--mcp-config", json.dumps({"mcpServers": {remote_mcp["name"]: {
+                "type": "stdio", "command": remote_mcp["command"], "args": remote_mcp["args"], "env": remote_mcp["env"]}}})]
         for d in extra_dirs or []:                       # compared codebases (D-034)
             cmd += ["--add-dir", d]
         result = self._exec(cmd, self.transcript(history), workdir, emit)

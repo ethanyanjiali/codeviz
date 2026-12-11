@@ -26,6 +26,8 @@ from pydantic import BaseModel
 from .explain import Level, Part, chat_turn, generate_code_guide, generate_level
 from .explain.tasks import neighbours
 from . import kb, walkthrough
+from . import remote_code
+from .explain.repo_tools import TOOL_SPECS, RepoTools
 from .compare import MAX_REPOS as MAX_COMPARE, Comparison, codebase_keys, compare_chat_turn, external_index, snapshot, generate_comparison, needs_import_paths, relation
 from .indexer import INDEXER_VERSION, analyze_repo, code_highlights, level_coverage, modules_in_scope
 from .indexer.fs import Budget, vcs_revision
@@ -60,6 +62,11 @@ class CompareIn(BaseModel):
     order: list[str] = []          # "local:<id>" / "<backend>:<id>" in display order (first = base)
     provider: "ProviderIn"
     refresh: bool = False
+
+
+class KbToolIn(BaseModel):
+    name: str
+    args: dict = {}
 
 
 class CompareChatIn(BaseModel):
@@ -182,7 +189,7 @@ def load_level(data: dict) -> Level:
 def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                provider_factory: Callable[[ProviderConfig], Provider] = make_provider,
                plugin_dirs: list[Path] | None = None, settings: AppSettings | None = None,
-               remote: RemoteConfig | None = None) -> FastAPI:
+               remote: RemoteConfig | None = None, gateway_factory: Callable | None = None) -> FastAPI:
     """`remote` switches on remote mode (D-030): token on every request, source roots, approved
     providers only. None = local mode, unchanged."""
     app = FastAPI(title="codeviz")
@@ -773,13 +780,20 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             indexes = [store.index(m["repo"]) if m["backend"] == "local" else
                        {"repo_name": m.get("name") or m["repo"], "repo": "", "external": True, "host": m.get("host"),
                         "modules": {}, "stats": {"modules": 0}, "languages": []} for m in members]
-            reply = compare_chat_turn(provider, indexes, comp, rec["relation"], body.row,
-                                      [{"role": m["role"], "content": m["content"]} for m in history], emit,
-                                      capabilities=agent_caps)
+            keys = codebase_keys(indexes)
+            # Dev-box codebases: read their code through the desktop app's gateway when the box is
+            # connected and shared with tools (D-043); otherwise the answer names the gap.
+            rtools, missing = remote_code.resolve(members, keys, getattr(provider, "remote_code", "tools"),
+                                                  gateway_factory or remote_code.gateway)
+            rids = {k: f"{m['backend']}/{m['repo']}" for k, m in zip(keys, members, strict=False) if m["backend"] != "local"}
+            reply, access = compare_chat_turn(provider, indexes, comp, rec["relation"], body.row,
+                                              [{"role": m["role"], "content": m["content"]} for m in history], emit,
+                                              capabilities=agent_caps, remote=rtools, missing=missing, remote_ids=rids)
             used = [k for k, v in agent_caps.items() if v is True]
             msgs = [*history, {"role": "assistant", "content": reply,
                                "model": getattr(provider, "last_model", None) or cfg.model,
-                               **({"capabilities": used} if used else {})}]
+                               **({"capabilities": used} if used else {}),
+                               **({"access": access} if any(a != "local" for a in access.values()) else {})}]
             return store.save_comparison_chat(cid, msgs, provider_meta(cfg))
         return jobs.submit("chat", "Comparison", work).to_dict()
 
@@ -1077,6 +1091,18 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             return kb.read_lines(read_file(store.index(rid), path), start, end)
         except BrowseError as e:
             raise HTTPException(404, str(e)) from e
+
+    @app.post("/api/kb/v1/codebases/{rid}/tool")
+    def kb_tool(rid: str, body: KbToolIn):
+        """The chat agent's read-only repo tools (list_dir, read_file, search, find_symbol), run here
+        for an agent on another machine (D-043). Never the shell tool."""
+        need_repo(rid)
+        if body.name not in {t["name"] for t in TOOL_SPECS}:
+            raise HTTPException(400, f"Unknown tool {body.name!r}")
+        try:
+            return {"text": RepoTools(store.index(rid), shell=False).run(body.name, body.args)}
+        except (ValueError, KeyError, TypeError) as e:
+            return {"text": f"Error: {e}"}
 
     @app.get("/api/kb/v1/codebases/{rid}/symbols")
     def kb_symbols(rid: str, name: str):

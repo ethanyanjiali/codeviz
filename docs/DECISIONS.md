@@ -6,6 +6,42 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-043 · 2026-12-10 · Comparison chat reads dev-box code through the connection
+**Why:** in a comparison that includes a codebase on a dev box, the chat only had that box's summary
+and the matrix. Questions about behaviour the matrix doesn't cover ("how does each one retry?") got
+answers built from summaries and docs. The user wants detail on demand: the agent should investigate
+the real code on every side.
+**What:**
+- **Matrix generation is unchanged:** still built from snapshots (D-035).
+- **Chat reads code on the box:** for each dev-box codebase, `remote_code.resolve` checks the desktop
+  app's agent gateway (D-038). If that box is connected **and** shared with tools, the chat gets the
+  same four read-only tools as for local code (`list_dir`, `read_file`, `search`, `find_symbol`), run
+  on the box via a new `POST /api/kb/v1/codebases/<id>/tool` endpoint (never the shell tool, paths
+  confined). The gateway allowlist gains `/tool`.
+- **How each provider gets the tools:**
+  - API providers: through the normal tool specs (`MultiRepoTools(remote=...)`).
+  - Claude Code and Codex: a scoped stdio MCP server, `codeviz mcp` with
+    `CODEVIZ_MCP_SCOPE={key: "<machine>/<repo>"}`. It offers only those tools, only for those
+    codebases, only through the gateway (no headless fallback). Claude Code gets
+    `--mcp-config` plus the `mcp__codeviz_remote` allow rule. Codex gets `-c mcp_servers.codeviz_remote.*`
+    plus `default_tools_approval_mode="approve"`, because headless exec can't answer approval prompts.
+  - Antigravity, Grok and plugins: `Provider.remote_code = None`, so their box codebases stay unread
+    and the answer says so.
+- **Prompt:** use the matrix to decide where to look, then search and read every readable codebase;
+  cite `<key>:path:line`. Name any unreadable codebase and why, and put the claims that rest on the
+  matrix or summary alone under "Not verified in source".
+- **UI:** each answer stores `access` ({key: local | remote | "unavailable: why"}). The chat shows
+  "<key>: read on its dev box" or "<key>: not read in source" (the reason is in the tooltip).
+- **Older box backend without `/tool`:** falls back to the `/file`, `/search` (literal) and `/symbols`
+  endpoints.
+- **Backend env:** the desktop app passes `CODEVIZ_DISCOVERY` so the backend finds the gateway. Tests
+  pin it to a temp path, so they never touch the real gateway.
+
+**Verified:** with the real Claude Code and Codex CLIs, two real backends (Mac and "box") and a
+stand-in gateway. Box online: both agents searched and read the box codebase and cited
+`ext:ext_accel/retry.py:2` for behaviour absent from the matrix. Box offline: the answer named the
+box, said why, and listed the ext claims as not verified.
+
 ## D-042 · 2026-12-10 · Developer ID signing and notarization for releases
 **Why:** unsigned (ad-hoc) builds make macOS ask for approval in Privacy & Security on every new Mac and after
 in-app updates, and some managed Macs refuse them outright.

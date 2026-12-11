@@ -210,6 +210,7 @@ def _adapt_chat(provider: Provider, info: PluginInfo) -> None:
 
 class CommandProvider(Provider):
     """Runs a command plugin per request using the codeviz-provider/1 stdin/stdout protocol."""
+    remote_code = None      # plugins run their own agent; no remote tools yet (D-043)
 
     def __init__(self, cfg: ProviderConfig, info: PluginInfo):
         super().__init__(cfg)

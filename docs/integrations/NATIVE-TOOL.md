@@ -27,6 +27,7 @@ citations and error states, and works with any of its model providers.
 | `GET /v1/codebases/<machine>/<repo>/search?q=` | `{hits: [{path, line, text}]}` |
 | `GET /v1/codebases/<machine>/<repo>/file?path=&start=&end=` | up to 400 numbered lines |
 | `GET /v1/codebases/<machine>/<repo>/symbols?name=` | definitions with `path:line` |
+| `POST /v1/codebases/<machine>/<repo>/tool` `{"name": "list_dir"\|"read_file"\|"search"\|"find_symbol", "args"}` | `{text}` — Codeviz's read-only repo tools run where the code is (regex `search` with a `path` filter, `list_dir`); used by comparison chat (D-043) |
 
 Errors: `{detail, error_info: {title, hint}}`. For a dev-box machine, 403 = the user hasn't shared it
 with tools (Codeviz → Settings → Connections), 503 = not connected right now. Only these paths and
