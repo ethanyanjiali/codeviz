@@ -119,7 +119,9 @@ D-049 chat panels: no forced scroll while answering, growing inputs, resizable p
 D-050 answers store `tools_used` (what ran); MCP-has-no-usable-servers warning; claude.ai connectors flagged.
 v0.10.7 published 2026-12-10: D-049b chat answers never scroll sideways; UI files sent no-cache.
 D-051 exports carry ISO times (message `at`, eventDate/documentMetadata/exportedAt to Atlas).
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.8…).
+v0.10.8 published 2026-12-14: D-052 no-code codebases (llm-d) get a clear error + Remove instead of
+`list index out of range`; the busy/error overlay is no longer a drag region (it froze the window).
+Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.9…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

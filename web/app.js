@@ -758,7 +758,18 @@ async function openLevelInner(path, { sel = null, force = false, version = null 
         const last = [...log].reverse().find((l) => l && !l.startsWith("Traceback"));
         if (last && state.path === path) $("#busyLine").textContent = last;
       });
-    } catch (e) { if (state.path === path) showBusyError(e.message, path); return; }
+    } catch (e) {
+      if (state.path !== path) return;
+      // A UserError (e.info) fails the same way again: no Retry, which would only loop back here.
+      if (e.info?.title) showBusyError(`${e.info.title}. ${e.info.hint || ""}`, path, false);
+      else showBusyError(e.message, path);
+      if (e.info?.title && !path && state.repo) {     // e.g. no source code at all: offer the way out
+        const r = state.repo, rb = state.backend;
+        $("#busyRemove").classList.remove("hidden");
+        $("#busyRemove").onclick = () => removeRepo(r.id, rb, r.repo_name);
+      }
+      return;
+    }
     if (state.path !== path) return;   // user navigated away meanwhile
   }
   hideBusy();
@@ -773,11 +784,12 @@ function showBusy(title, line) {
   $("#busyTitle").textContent = title;
   $("#busyLine").textContent = line || "";
   $("#busyRetry").classList.add("hidden");
+  $("#busyRemove").classList.add("hidden");
 }
-function showBusyError(msg, path) {
+function showBusyError(msg, path, retry = true) {
   showBusy("Couldn't build this view", msg);
   $("#busy").classList.add("error");
-  $("#busyRetry").classList.remove("hidden");
+  $("#busyRetry").classList.toggle("hidden", !retry);
   $("#busyRetry").onclick = () => openLevel(path);
 }
 function hideBusy() { $("#busy").classList.add("hidden"); }
@@ -3358,15 +3370,24 @@ async function renderCodebases() {
   });
   $$(".cb-del", box).forEach((b) => b.onclick = async () => {
     const id = b.closest(".cb").dataset.id, rb = b.closest(".cb").dataset.b, r = state.repos.find((x) => x.id === id && x.backend === rb);
-    if (!confirm(`Remove ${r.repo_name} from Codeviz? Its diagrams and chats are deleted; the source folder is not touched.`)) return;
-    await api(`/api/repos/${id}`, { method: "DELETE", backend: rb });
-    if (state.repo?.id === id && state.backend === rb) {
-      state.repo = null; clearDiagram(); closePanel(true);
-      $("#repoName").textContent = "No codebase"; $("#crumbs").innerHTML = "";
-    }
-    await renderCodebases();
-    if (!state.repo && !state.repos.length) $("#hero").classList.remove("hidden");
+    if (await removeRepo(id, rb, r.repo_name)) await renderCodebases();
   });
+}
+
+/* Forget a codebase: its diagrams and chats, never the source folder. True if it was removed. */
+async function removeRepo(id, rb, name) {
+  if (!confirm(`Remove ${name} from Codeviz? Its diagrams and chats are deleted; the source folder is not touched.`)) return false;
+  try { await api(`/api/repos/${id}`, { method: "DELETE", backend: rb }); }
+  catch (e) { toast(e.message); return false; }
+  state.repos = (state.repos || []).filter((x) => !(x.id === id && x.backend === rb));
+  if (state.repo?.id === id && state.backend === rb) {
+    state.repo = null; clearDiagram(); closePanel(true); hideBusy();
+    $("#repoName").textContent = "No codebase"; $("#crumbs").innerHTML = "";
+    const saved = localStorage.getItem("codeviz.repo");
+    if (saved === id || saved === `${rb}/${id}`) localStorage.removeItem("codeviz.repo");
+  }
+  if (!state.repo) $("#hero").classList.remove("hidden");
+  return true;
 }
 
 /* Settings → Integrations (D-038): agent gateway status and copy-paste MCP setup. */

@@ -164,6 +164,8 @@ def code_areas(index: dict, scope: set[str] | None = None, max_areas: int = 25) 
     biggest area while it holds more than 40% of the code (so one dominant package such as
     `sglang` becomes `sglang.srt.managers`, `sglang.srt.layers`, ...)."""
     mods = [m for n, m in index["modules"].items() if scope is None or n in scope]
+    if not mods:
+        return []                                  # nothing indexed: no areas
     total = sum(m["loc"] for m in mods) or 1
 
     def split(ms: list[dict], depth: int) -> dict[str, list[dict]]:

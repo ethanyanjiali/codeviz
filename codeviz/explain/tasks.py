@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..indexer import modules_in_scope, outline_for_llm, areas_text, level_coverage
+from ..errors import UserError
 from ..llm import Provider
 from .repo_tools import SHELL_SPEC, TOOL_SPECS, RepoTools
 from .schemas import CodeGuide, Level, Part
@@ -99,6 +100,12 @@ Write plainly and concisely."""
 def generate_level(provider: Provider, index: dict, chain: list[Part], emit: Emit = print,
                    parent: Level | None = None) -> Level:
     repo = Path(index["repo"])
+    if not index.get("modules"):
+        raise UserError(
+            f"No source code to map in {index['repo_name']}",
+            "Codeviz found no code files it reads here. Tests, scripts, docs, examples and hidden "
+            "folders are skipped, and config such as YAML or Helm charts isn't read. If the code lives "
+            "in other repositories, add those instead.")
     if not chain:
         outline = outline_for_llm(index, OUTLINE_CHARS)
         emit(f"Mapping the top level of {index['repo_name']}…")
