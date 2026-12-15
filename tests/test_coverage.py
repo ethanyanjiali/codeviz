@@ -130,3 +130,21 @@ def test_versions_freshness_and_refresh(tmp_path, mini_repo, canned):
     old = c.get(f"/api/repos/{rid}/level?path=&version={versions[0]['version']}").json()
     assert old["version"] == versions[0]["version"] and old["meta"]["created_at"] == first["meta"]["created_at"]
     assert c.get(f"/api/repos/{rid}/level?path=&version=../x").status_code == 404
+
+
+def test_repo_with_no_indexed_code_says_so_instead_of_crashing(tmp_path):
+    """A deployment repo whose only code is in scripts/ and tests (llm-d) indexes to nothing:
+    the level must fail with a clear UserError, not `list index out of range`."""
+    import pytest
+    from codeviz.errors import UserError
+    root = tmp_path / "deploy"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "guide.py").write_text("def main():\n    return 1\n")
+    (root / "charts").mkdir()
+    (root / "charts" / "values.yaml").write_text("replicas: 2\n")
+    ix = analyze_repo(str(root))
+    assert ix["modules"] == {}
+    assert code_areas(ix) == [] and level_coverage(ix, [])["missing"] == []
+    assert areas_text(ix).startswith("## Code by area")
+    with pytest.raises(UserError, match="No source code to map in deploy"):
+        generate_level(FakeProvider(), ix, [], emit=lambda _: None)

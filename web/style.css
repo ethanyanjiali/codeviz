@@ -323,8 +323,8 @@ select { appearance: none; padding-right: 28px;
 
 /* desktop app (Electron, D-015): leave room for the macOS traffic lights; the top bar drags the window */
 html.electron .topbar { left: 86px; top: 10px; }
-html.electron .topbar, html.electron .busy { -webkit-app-region: drag; }
-html.electron .topbar .cluster, html.electron .busy button { -webkit-app-region: no-drag; }
+html.electron .topbar { -webkit-app-region: drag; }   /* not .busy: a full-window drag area swallows every click */
+html.electron .topbar .cluster { -webkit-app-region: no-drag; }
 html.electron .popover { top: 62px; }
 html.electron #repoPop { left: 86px !important; }
 

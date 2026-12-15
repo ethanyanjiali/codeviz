@@ -6,6 +6,23 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-052 · 2026-12-14 · A codebase with no readable code says so; the error screen never traps the window
+
+llm-d/llm-d (mostly Helm/YAML and docs; its Python is all in `scripts/`, tests, `.github` and
+hyphenated folders) indexes to zero modules, and mapping it failed with `list index out of range`
+(`code_areas` took `areas[0]` of an empty list). In the desktop app the full-window busy/error
+overlay was also an Electron drag region, so every click outside the top bar and Retry became a
+window drag; Retry repeated the same failure and launch reopened the same codebase, leaving no way out.
+- `code_areas` returns `[]` for an empty scope; `generate_level` raises
+  `UserError("No source code to map in <name>")` with a hint (what is skipped; add the repos where
+  the code lives) before any model call.
+- Only the top bar is a drag region (`html.electron .topbar`), never `.busy`.
+- An error with `error_info` (a UserError) shows its title and hint and no Retry. At the top level
+  it offers **Remove this codebase**; `removeRepo()` (shared with Settings → Codebases) also hides the
+  error screen and clears the remembered `codeviz.repo`, so launch doesn't reopen it.
+
+---
+
 ## D-051 · 2026-12-10 · Exports carry when things happened (for Atlas's timeline)
 
 Atlas files items on its timeline by `eventDate` and never substitutes the capture/receive time,
