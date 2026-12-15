@@ -24,6 +24,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -69,6 +70,8 @@ class Store:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         (self.root / "repos").mkdir(parents=True, exist_ok=True)
+        self._index_cache: dict[Path, tuple] = {}
+        self._index_lock = threading.Lock()
 
     def relocate(self, new_root: str | Path, mode: str) -> None:
         """Switch the data dir. mode: "move" (copy here, then delete the old copy), "copy"
@@ -119,8 +122,38 @@ class Store:
     def meta(self, repo_id: str) -> dict:
         return self._read(self._dir(repo_id) / "meta.json")
 
+    INDEX_CACHE = 3            # parsed indexes kept in memory (a big one is ~20 MB of JSON)
+
     def index(self, repo_id: str) -> dict:
-        return self._read(self._dir(repo_id) / "index.json")
+        """The codebase's index. Parsed once and reused while the file is unchanged (D-052b):
+        opening a codebase reads it several times, and parsing vllm's takes ~0.1-0.2 s each time.
+        Callers must treat it as read-only."""
+        path = self._dir(repo_id) / "index.json"
+        if not materialize(path):
+            return None
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cache = self._index_cache
+        with self._index_lock:
+            hit = cache.get(path)
+            if hit and hit[0] == key:
+                cache[path] = cache.pop(path)          # most recently used last
+                return hit[1]
+        data = json.loads(path.read_text())
+        with self._index_lock:
+            cache.pop(path, None)
+            cache[path] = (key, data)
+            while len(cache) > self.INDEX_CACHE:
+                cache.pop(next(iter(cache)))
+        return data
+
+    def index_key(self, repo_id: str) -> tuple | None:
+        """Changes whenever the index file does (for caches derived from it)."""
+        try:
+            st = (self._dir(repo_id) / "index.json").stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
 
     def delete_repo(self, repo_id: str) -> None:
         """Forget a codebase: its index, levels and chats. Never touches the source folder."""
