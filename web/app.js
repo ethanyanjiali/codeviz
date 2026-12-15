@@ -1069,6 +1069,21 @@ function applyCam(mode) {
   const { x, y, k } = state.cam;
   world.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
 }
+// Pointer and wheel events can arrive several times per frame; apply the camera once per frame (D-052b).
+let camPending = false;
+function camFrame() {
+  if (camPending) return;
+  camPending = true;
+  requestAnimationFrame(() => { camPending = false; applyCam(); });
+}
+// While the diagram moves, panels drop their backdrop blur (re-blurring the moving diagram under
+// every panel each frame was most of the panning cost, D-052b) and get it back once it stops.
+let panIdle = 0;
+function panning(on) {
+  clearTimeout(panIdle);
+  if (on) { document.documentElement.classList.add("panning"); panIdle = setTimeout(() => panning(false), 1500); }
+  else panIdle = setTimeout(() => document.documentElement.classList.remove("panning"), 120);
+}
 
 /* ---- resizable right panel (component/codebase panel and comparison panel share one width) */
 const PANEL_MIN = 360, PANEL_DEFAULT = 440;
@@ -1125,7 +1140,7 @@ function fit(animate = true) {
 function zoomAt(factor, cx, cy, animate) {
   const { x, y, k } = state.cam, nk = clamp(k * factor, 0.2, 2.5);
   state.cam = { k: nk, x: cx - (cx - x) * (nk / k), y: cy - (cy - y) * (nk / k) };
-  applyCam(animate ? "animate" : null);
+  if (animate) applyCam("animate"); else camFrame();
 }
 
 function enterAnimation() {
@@ -1981,7 +1996,8 @@ function wireCode() {
     e.stopPropagation();
     const pop = $("#recentPop"), open = pop.classList.contains("hidden");
     closePopovers();
-    if (open) { pop.classList.remove("hidden"); placeUnder(pop, $("#recentBtn")); renderRecent(); }
+    if (open) { pop.classList.remove("hidden"); placeUnder(pop, $("#recentBtn"));
+      renderRecent().catch((e) => { $("#recentList").innerHTML = `<div class="msg err">${esc(e.message || String(e))}</div>`; }); }
   };
   $("#askBtn").onclick = (e) => { e.stopPropagation(); if (state.mode === "code") closeCode(); openRepoPanel("chat"); };
   $("#cvClose").onclick = closeCode;
@@ -3334,10 +3350,11 @@ async function renderCodebases() {
   await loadRepos();
   const box = $("#cbList");
   if (!state.repos.length) { box.innerHTML = `<p class="note">No codebases yet — add one from the repo menu.</p>`; return; }
-  const tops = await Promise.all(state.repos.map((r) =>
-    api(`/api/repos/${r.id}/level?path=`, { backend: r.backend }).then((l) => l.result.parts.map((p) => p.id)).catch(() => [])));
-  box.innerHTML = state.repos.map((r, i) => {
-    const c = openCommands(r, tops[i]);
+  // Draw the list at once; the top-level part ids (only for the agent instructions) follow per
+  // codebase, since reading a level can be slow (e.g. iCloud fetching an evicted file, D-052b).
+  const repos = state.repos;
+  box.innerHTML = repos.map((r) => {
+    const c = openCommands(r, []);
     return `<div class="cb" data-id="${esc(r.id)}" data-b="${esc(r.backend)}">
       <div class="cb-head"><div><div class="cb-name">${esc(r.repo_name)}${r.backend !== "local" ? ` <span class="host-badge">${esc(bLabel(r.backend))}</span>` : ""}</div>
         <div class="cb-path">${esc(isGitUrl(r.source) ? r.source : r.path)} · ${r.stats.modules.toLocaleString()} files</div></div>
@@ -3348,7 +3365,7 @@ async function renderCodebases() {
         <div class="cmd-label">Command line</div>
         <div class="cmd"><code>${esc(c.cli)}</code><button class="copy" data-copy="${esc(c.cli)}" title="Copy">${icon("copy")}</button></div>
         <div class="cmd-label">Instructions for an agent</div>
-        <div class="cmd multi"><code>${esc(c.agent)}</code><button class="copy" data-copy="${esc(c.agent)}" title="Copy">${icon("copy")}</button></div>
+        <div class="cmd multi cb-agent"><code>${esc(c.agent)}</code><button class="copy" data-copy="${esc(c.agent)}" title="Copy">${icon("copy")}</button></div>
         <div class="cmd-label">HTTP API</div>
         <p class="note">POST <code>{"source": …}</code> to <code>/api/open</code> on the URL in
           <code>~/Library/Application Support/Codeviz/server.json</code> — see docs/INTEGRATION.md.</p>
@@ -3356,6 +3373,16 @@ async function renderCodebases() {
     </div>`;
   }).join("");
   $$(".copy", box).forEach((b) => b.onclick = () => copyText(b.dataset.copy, b));
+  $$(".cb", box).forEach((cb, i) => {
+    const r = repos[i];
+    api(`/api/repos/${r.id}/level?path=`, { backend: r.backend }).then((l) => {
+      const ids = l.result.parts.map((p) => p.id), el = cb.querySelector(".cb-agent");
+      if (!ids.length || !el?.isConnected) return;
+      const agent = openCommands(r, ids).agent;
+      el.querySelector("code").textContent = agent;
+      el.querySelector(".copy").dataset.copy = agent;
+    }).catch(() => {});
+  });
   $$(".cb-reindex", box).forEach((b) => b.onclick = async () => {
     const cb = b.closest(".cb"), id = cb.dataset.id, rb = cb.dataset.b;
     b.disabled = true; b.textContent = "Re-reading…";
@@ -3733,10 +3760,11 @@ function wire() {
     drag.moved = true;
     stage.classList.add("dragging");
     state.cam.x = drag.cx + dx; state.cam.y = drag.cy + dy;
-    applyCam();
+    camFrame(); panning(true);
   });
   stage.addEventListener("pointerup", () => {
     if (drag && !drag.moved && state.sel) closePanel();
+    if (drag?.moved) panning(false);
     drag = null;
     stage.classList.remove("dragging");
   });
@@ -3746,6 +3774,7 @@ function wire() {
     e.preventDefault();
     const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
     zoomAt(Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0025)), e.clientX, e.clientY);
+    panning(true); panning(false);
   }, { passive: false });
   $("#zoomIn").onclick = () => zoomAt(1.25, innerWidth / 2, innerHeight / 2, true);
   $("#zoomOut").onclick = () => zoomAt(0.8, innerWidth / 2, innerHeight / 2, true);

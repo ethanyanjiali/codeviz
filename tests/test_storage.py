@@ -78,3 +78,31 @@ def test_icloud_placeholder_is_downloaded(tmp_path):
         path.write_text('{"ok": 1}')
     assert materialize(f, download=fake_download) and calls == [f]
     assert not materialize(tmp_path / "missing.json")
+
+
+def test_index_is_parsed_once_and_reread_when_the_file_changes(tmp_path, monkeypatch):
+    """D-052b: opening a codebase reads its index several times; a big one must be parsed once,
+    and a re-index (new file) must be seen at once."""
+    store = Store(tmp_path / "data")
+    ix = {"repo": str(tmp_path / "r"), "repo_name": "r", "stats": {}, "languages": [], "modules": {"a": {"loc": 1}}}
+    rid = store.save_repo({}, ix)
+    parses = []
+    real = json.loads
+    monkeypatch.setattr("codeviz.store.json.loads", lambda s, *a, **k: parses.append(1) or real(s, *a, **k))
+    first = store.index(rid)
+    assert store.index(rid) is first and len(parses) == 1
+    store.save_repo({}, {**ix, "modules": {"a": {"loc": 1}, "b": {"loc": 2}}})
+    assert set(store.index(rid)["modules"]) == {"a", "b"}
+
+
+def test_listing_comparisons_never_parses_an_index(tmp_path, monkeypatch):
+    """D-052b: the names come from meta.json; parsing two 20 MB indexes kept a menu loading."""
+    c, store, _, _ = make(tmp_path)
+    ids = [store.save_repo({}, {"repo": str(tmp_path / n), "repo_name": n, "stats": {}, "languages": [],
+                                "modules": {}}) for n in ("one", "two")]
+    (store.root / "comparisons").mkdir(parents=True, exist_ok=True)
+    (store.root / "comparisons" / "cmp-0123456789ab.json").write_text(json.dumps(
+        {"meta": {"id": "cmp-0123456789ab", "repos": ids}, "relation": {"mode": "independent"}, "result": {"headline": "h"}}))
+    monkeypatch.setattr(store, "index", lambda rid: (_ for _ in ()).throw(AssertionError("index parsed")))
+    listed = c.get("/api/comparisons").json()
+    assert [x["names"] for x in listed if x["id"] == "cmp-0123456789ab"] == [["one", "two"]]

@@ -452,6 +452,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
     running: dict[tuple[str, str], str] = {}   # (repo, level path) -> job id, to dedupe double clicks
 
     # ---- diagram levels
+    coverage_memo: dict[tuple, dict] = {}       # GET level coverage, keyed by index + level
+
     @app.get("/api/repos/{rid}/level")
     def get_level(rid: str, path: str = "", version: str = ""):
         need_repo(rid)
@@ -462,12 +464,19 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         # newly found code says so. Older levels have none stored; newer keep theirs as
         # `coverage_at_generation`. Cheap; not saved.
         try:
-            index = store.index(rid)
-            chain = resolve_chain(rid, path) if path else []
-            scope = modules_in_scope(index, chain[-1].packages) if chain else None
             parts = [p.get("packages") or [] for p in rec["result"].get("parts", [])]
+            chain = resolve_chain(rid, path) if path else []
+            scope_pkgs = tuple(chain[-1].packages) if chain else None
+            ck = (rid, store.index_key(rid), scope_pkgs, tuple(map(tuple, parts)))
+            if (cov := coverage_memo.get(ck)) is None:       # ~0.1-0.2 s on a big codebase (D-052b)
+                index = store.index(rid)
+                scope = modules_in_scope(index, list(scope_pkgs)) if chain else None
+                cov = level_coverage(index, parts, scope)
+                if len(coverage_memo) > 200:
+                    coverage_memo.clear()
+                coverage_memo[ck] = cov
             gen = rec["meta"].get("coverage")
-            rec = {**rec, "meta": {**rec["meta"], "coverage": level_coverage(index, parts, scope),
+            rec = {**rec, "meta": {**rec["meta"], "coverage": cov,
                                    **({"coverage_at_generation": gen} if gen else {})}}
         except (HTTPException, KeyError, ValueError):
             pass
@@ -674,8 +683,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         repos = []
         ids = rec["meta"]["repos"]
         members = rec["meta"].get("members") or [{"backend": "local", "repo": r} for r in ids]
-        names = [m.get("name") or (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
-                 if m["backend"] != "local" else (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
+        local_name = lambda r: ((store.meta(r) or {}).get("repo_name") or r) if store.has_repo(r) else r  # meta, not the index
+        names = [(m.get("name") or local_name(m["repo"])) if m["backend"] != "local" else local_name(m["repo"])
                  for m in members]
         keys = codebase_keys([{"repo_name": n} for n in names])      # how chat answers tag files
         for m, name, key, gen in zip(members, names, keys, rec["meta"].get("levels_at") or [None] * len(ids), strict=False):
@@ -705,8 +714,11 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         out = []
         for c in store.list_comparisons():
             members = c.get("members") or [{"backend": "local", "repo": r} for r in c["repos"]]
+            # Names from meta.json, not the index: parsing two 20 MB indexes just for their names
+            # kept the Recent conversations menu on "Loading…" (D-052b).
             out.append({**c, "names": [m.get("name") or m["repo"] if m["backend"] != "local" else
-                                       (store.index(m["repo"])["repo_name"] if store.has_repo(m["repo"]) else m["repo"])
+                                       ((store.meta(m["repo"]) or {}).get("repo_name") or m["repo"])
+                                       if store.has_repo(m["repo"]) else m["repo"]
                                        for m in members]})
         return out
 

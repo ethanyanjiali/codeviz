@@ -6,6 +6,30 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-052b · 2026-12-14 · Big indexes are parsed once; panning doesn't repaint what it needn't
+
+Switching codebases was slow the first time and panning could stutter; Recent conversations and
+Settings → Codebases could sit empty or on "Loading…". Measured on real data (vllm/sglang indexes
+are 24/20 MB of JSON):
+- `Store.index()` parsed the whole file on every call (0.1-0.2 s; several calls per codebase
+  switch, contending with each other). It now keeps the last 3 parsed indexes, keyed by the file's
+  mtime/size/inode, so a re-index is seen at once. **Callers must treat the index as read-only.**
+- GET level recomputed coverage against the index every time (0.1-0.17 s); memoized by index key,
+  scope packages and part packages.
+- `/api/comparisons` (and comparison names) parsed every member's index for its name; names come
+  from `meta.json` now. That parse was why Recent conversations stayed on "Loading…".
+- Settings → Codebases draws at once; each codebase's top-level part ids (only for the agent
+  instructions) fill in afterwards. The Recent conversations menu shows an error instead of
+  staying on "Loading…" if building it fails.
+- Panning: the camera is applied once per animation frame; the edge dash animation runs only on
+  edges that are visible (highlighted / entry), not on every hidden edge; hidden edge labels carry
+  no backdrop blur; and while the diagram moves, panels swap their backdrop blur for the solid
+  glass colour (`html.panning`), restored 120 ms after it stops. Headless Chrome, synthetic drag on
+  vllm: median frame 33 ms → 17 ms.
+Result: first open of vllm ≈ 0.3 s of backend time (from ≈ 1.5 s), later opens ≈ 0.01 s.
+
+---
+
 ## D-052 · 2026-12-14 · A codebase with no readable code says so; the error screen never traps the window
 
 llm-d/llm-d (mostly Helm/YAML and docs; its Python is all in `scripts/`, tests, `.github` and
