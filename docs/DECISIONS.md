@@ -6,6 +6,29 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-053 · 2026-12-18 · Chat knows the git history; pull from inside the app
+
+Asked "what changed since 343d4262", the chat agent (Shell off, the default) had only file tools: it
+reconstructed the range from `.git/logs/HEAD` and file modification order. And updating a codebase
+meant leaving the app to `git pull`, then coming back to re-index and regenerate.
+- `codeviz/githistory.py` `history_text()`: Codeviz runs git itself and adds a "Code history" block
+  to every chat's context (part and whole-codebase): HEAD and branch, commits + `--shortstat` +
+  `--dirstat` since the revision the diagram was drawn from and since the last index, since any
+  commit id the user mentions (or "not found; may predate the shallow clone"), and the 15 most
+  recent commits. Capped at 14k chars; ~0.1 s on vllm. Works for every provider without a shell.
+- `pull()`: fetch, then `merge --ff-only @{u}`. Never merges, rebases or overwrites local changes;
+  detached HEAD, no upstream, divergence and conflicting local edits are UserErrors saying what to
+  do in Terminal. `POST /refresh {pull}`: `true` pulls any git checkout with an upstream (local
+  folders and dev boxes too); omitted keeps the old default (pull only URL clones on this Mac).
+  `GET /freshness` reports `can_pull`, `branch`, `upstream`.
+- UI: **Pull** in the diagram's info pill → confirm → pull + re-index → "Pulled N commits; regenerate
+  <level> now?".
+- URL clones are still cloned `--depth 1`, but updates no longer pull `--depth 1`: that cut the
+  history between the old and new commit, which the chat history (and a future timeline) needs.
+See docs/PLAN-timeline.md for the proposed timeline of major changes.
+
+---
+
 ## D-052b · 2026-12-14 · Big indexes are parsed once; panning doesn't repaint what it needn't
 
 Switching codebases was slow the first time and panning could stutter; Recent conversations and
