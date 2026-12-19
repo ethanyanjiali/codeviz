@@ -87,6 +87,12 @@ class Level(_Strict):
 
 # ---- timeline (D-054b): the model's write-up of measured milestones
 
+class MilestoneFeature(_Strict):
+    title: str                  # one big update of the week, like a release-note headline
+    summary: str                # 1-2 sentences: what it added or changed
+    key_commits: list[str]      # 1-4 short hashes of the commits that carried it
+
+
 class MilestoneNote(_Strict):
     id: str                     # the milestone id it describes (e.g. "2026-W50")
     title: str                  # the feature or change, like a release-note headline (<= 8 words)
@@ -94,6 +100,7 @@ class MilestoneNote(_Strict):
     why: str                    # 1 sentence: why it matters for someone working on the codebase
     parts: list[str]            # diagram part ids it affects most
     key_commits: list[str]      # 1-5 short hashes of the commits that carried it
+    features: list[MilestoneFeature] = []   # each distinct big update of the week, biggest first
 
 
 class MilestoneNotes(_Strict):

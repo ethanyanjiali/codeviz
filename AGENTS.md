@@ -131,7 +131,11 @@ v0.10.11 published 2026-12-18: D-054 timeline (`codeviz/timeline.py`, `GET /api/
 strip): weekly milestones measured from main-branch commits since the baseline (`meta.first_revision` recorded),
 each written up by the model (D-054b: `POST /timeline/write`, `timeline-notes.json`, Rewrite). Next per
 docs/PLAN-timeline.md: repair history lost to old `--depth 1` pulls, diagram as of a milestone, MCP/export.
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.12…).
+v0.11.0 published 2026-12-18 (minor: Timeline): D-054c no raw commits (progress until the write-up exists,
+then summary + Key PRs linked via `pr_url`), per-week `features` (several big updates, each with Ask),
+Ask about a milestone attaches `about: {kind: "milestone"}` → `milestone_context()` (write-up, key commits'
+messages + diffs, created files). NOTES_VERSION 2.
+Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.11.1…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

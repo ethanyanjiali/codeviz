@@ -28,7 +28,7 @@ NEW_AREA_MIN_LINES = 200
 PART_MIN_LINES = 400
 PART_MIN_SHARE = 0.03           # of the part's current lines
 _PR = re.compile(r"\(#(\d+)\)\s*$|^Merge pull request #(\d+)")
-TIMELINE_VERSION = 1
+TIMELINE_VERSION = 2
 
 
 # ------------------------------------------------------------------ git facts
@@ -111,6 +111,13 @@ def _area(path: str) -> str:
     """A folder at most two levels deep: where 'new areas' are detected."""
     parts = path.split("/")[:-1]
     return "/".join(parts[:2]) if parts else ""
+
+
+def pr_url_template(repo) -> str | None:
+    """'https://github.com/owner/repo/pull/{n}' when origin is on GitHub, else None."""
+    _, url, _ = git(repo, "remote", "get-url", "origin")
+    m = re.match(r"(?:https?://|ssh://git@|git@)github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?/?$", url or "")
+    return f"https://github.com/{m.group(1)}/{m.group(2)}/pull/{{n}}" if m else None
 
 
 # ------------------------------------------------------------------ measuring
@@ -282,7 +289,7 @@ def build(repo, index: dict, top_parts: list[dict], meta: dict, recorded: list[s
                 break
         appear[pid] = when
 
-    return {"version": TIMELINE_VERSION, "available": True, "branch": branch or None,
+    return {"version": TIMELINE_VERSION, "available": True, "branch": branch or None, "pr_url": pr_url_template(repo),
             "baseline": base, "head": {"rev": head, "short": head[:9], "at": head_at},
             "commits": [{"short": c["short"], "at": c["at"], "subject": c["subject"][:120],
                          "lines": sum(a + d for a, d in c["files"].values())} for c in commits],
@@ -293,6 +300,7 @@ def build(repo, index: dict, top_parts: list[dict], meta: dict, recorded: list[s
 # ------------------------------------------------------------------ AI write-ups (D-054b)
 
 NOTES_BATCH = 6
+NOTES_VERSION = 2               # bump when the write-up's shape changes: older ones are rewritten
 
 MILESTONE_SYSTEM = """You write the history of a codebase as milestones, for an engineer who wants to
 understand how its big features got in. Each milestone below is one week of the main branch in which
@@ -309,13 +317,18 @@ For each milestone write:
 - why: one sentence on why it matters to someone working on this codebase.
 - parts: the diagram part ids it affects most (from the ids given; may be empty).
 - key_commits: 1-5 short hashes, copied from the list, of the commits that carried it.
-Use only what the measurements and commit subjects support; never invent features or ids."""
+- features: one entry per distinct big update in the week, biggest first (several major changes
+  that are really one feature are one entry; a week with one big update has one entry). Each:
+  title (release-note headline), summary (1-2 sentences), key_commits (1-4 short hashes).
+Use only what the measurements, commit subjects and commit messages support; never invent features
+or ids."""
 
 
 def milestone_sig(m: dict) -> str:
     """Identifies a milestone's content: a write-up is reused until its commits change."""
     import hashlib
-    return hashlib.sha1((m["id"] + ":" + ",".join(c["short"] for c in m["commits"])).encode()).hexdigest()[:16]
+    raw = f"v{NOTES_VERSION}:{m['id']}:" + ",".join(c["short"] for c in m["commits"])
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
 def _symbols(index: dict, path: str) -> str:
@@ -334,7 +347,14 @@ def _symbols(index: dict, path: str) -> str:
     return " — " + "; ".join(bits) if bits else ""
 
 
-def _milestone_text(m: dict, index: dict, names: dict) -> str:
+def commit_message(repo, short: str, limit: int = 1500) -> str:
+    """The full commit message (squash merges usually carry the PR description)."""
+    code, out, _ = git(repo, "show", "-s", "--format=%B", short)
+    out = out.strip() if code == 0 else ""
+    return out if len(out) <= limit else out[:limit] + " …"
+
+
+def _milestone_text(m: dict, index: dict, names: dict, repo=None) -> str:
     when = dt.date.fromtimestamp(m["week_start"]).isoformat()
     arcs = "\n".join(f"- {a['label']}: {a['lines']:,} lines, {len(a['commits'])} commits, "
                      f"{dt.date.fromtimestamp(a['start'])} to {dt.date.fromtimestamp(a['end'])}; "
@@ -346,12 +366,18 @@ def _milestone_text(m: dict, index: dict, names: dict) -> str:
     more = f"\n… and {len(m['commits']) - 40} smaller commits" if len(m["commits"]) > 40 else ""
     created = "\n".join(f"- {p} ({n:,} lines){_symbols(index, p)}" for p, n in m["files"]["created"]) or "(none)"
     changed = "\n".join(f"- {p} ({n:,} lines changed){_symbols(index, p)}" for p, n in m["files"]["changed"]) or "(none)"
+    msgs = ""
+    if repo is not None:
+        big = sorted(m["commits"], key=lambda c: -c["lines"])[:6]
+        msgs = "\nMessages of the largest commits:\n" + "\n\n".join(
+            f"[{c['short']}]\n{commit_message(repo, c['short'], 900)}" for c in big)
     return (f"## Milestone {m['id']} (week of {when})\nMeasured: {m['summary']}\nMajor changes:\n{arcs}\n"
             f"Diagram parts touched: {parts}\nCommits (largest first):\n{commits}{more}\n"
-            f"Files created:\n{created}\nFiles most changed:\n{changed}")
+            f"Files created:\n{created}\nFiles most changed:\n{changed}{msgs}")
 
 
-def write_milestones(provider, timeline: dict, index: dict, top_parts: list[dict], pending: list[dict], emit) -> dict:
+def write_milestones(provider, timeline: dict, index: dict, top_parts: list[dict], pending: list[dict], emit,
+                     repo=None) -> dict:
     """Ask the model to write up `pending` milestones (batches of NOTES_BATCH). Returns
     {sig: note}; every cited part and commit is checked against the measurements."""
     from .explain.schemas import MilestoneNotes
@@ -366,7 +392,7 @@ def write_milestones(provider, timeline: dict, index: dict, top_parts: list[dict
         n = len(pending)
         emit(f"Writing {n} milestone summar{'y' if n == 1 else 'ies'}…" if n <= NOTES_BATCH
              else f"Writing milestone summaries {i + 1}-{i + len(batch)} of {n}…")
-        user = head + "\n\n" + "\n\n".join(_milestone_text(m, index, names) for m in batch)
+        user = head + "\n\n" + "\n\n".join(_milestone_text(m, index, names, repo) for m in batch)
         res = provider.structured(MILESTONE_SYSTEM, user, MilestoneNotes, emit)
         by_id = {m["id"]: m for m in batch}
         for note in res.milestones:
@@ -374,10 +400,64 @@ def write_milestones(provider, timeline: dict, index: dict, top_parts: list[dict
             if not m:
                 continue
             shorts = {c["short"] for c in m["commits"]}
+
+            def cited(ids, n):
+                return list(dict.fromkeys(s for c in ids for s in shorts
+                                          if len(c) >= 7 and (s.startswith(c[:len(s)]) or c.startswith(s))))[:n]
             out[milestone_sig(m)] = {
+                "features": [{"title": f.title.strip()[:120], "summary": f.summary.strip(),
+                              "key_commits": cited(f.key_commits, 4)} for f in note.features if f.title.strip()],
                 "title": note.title.strip()[:120], "summary": note.summary.strip(), "why": note.why.strip(),
                 "parts": [p for p in note.parts if p in names],
-                "key_commits": list(dict.fromkeys(
-                    s for c in note.key_commits for s in shorts
-                    if len(c) >= 7 and (s.startswith(c[:len(s)]) or c.startswith(s))))[:5]}
+                "key_commits": cited(note.key_commits, 5)}
     return out
+
+
+# ------------------------------------------------------------------ Ask about a milestone (D-054c)
+
+ASK_DIFF_CHARS = 5000           # per key commit
+ASK_TOTAL_CHARS = 24_000
+
+
+def milestone_context(repo, tl: dict, m: dict, index: dict, names: dict, feature: int | None = None) -> tuple[str, str]:
+    """(label, context) for a chat question about a milestone, or one feature of it: the write-up,
+    the key commits' full messages (PR descriptions) and code diffs, and the files it created with
+    their symbols, so the agent can explain how the feature was designed."""
+    ai = m.get("ai") or {}
+    feats = ai.get("features") or []
+    f = feats[feature] if feature is not None and 0 <= feature < len(feats) else None
+    title = (f or ai).get("title") or f"the week of {dt.date.fromtimestamp(m['week_start'])}"
+    keys = (f or ai).get("key_commits") or [c["short"] for c in sorted(m["commits"], key=lambda c: -c["lines"])[:3]]
+    by = {c["short"]: c for c in m["commits"]}
+    lines = [f"The user is asking about a milestone in this codebase's history: “{title}” "
+             f"(week of {dt.date.fromtimestamp(m['week_start'])}, {m['summary']}). They want to understand how "
+             "this feature got in and how it was designed: the problem it solves, the design choices visible in "
+             "the code and commit messages, the main classes and functions, and how it connects to the rest of "
+             "the architecture. Read the files below for detail; cite commits and files."]
+    if f:
+        lines.append(f"Feature: {f['title']}: {f['summary']}")
+    if ai:
+        lines.append(f"Milestone summary: {ai.get('summary', '')}\nWhy it matters: {ai.get('why', '')}")
+        if not f and len(feats) > 1:
+            lines.append("Big updates that week:\n" + "\n".join(f"- {x['title']}: {x['summary']}" for x in feats))
+    parts = [names.get(p, p) for p in m["parts"]["added"] + m["parts"]["changed"]]
+    if parts:
+        lines.append("Diagram parts it touched: " + ", ".join(parts))
+    lines.append("Files it created:\n" + ("\n".join(f"- {p} ({n:,} lines){_symbols(index, p)}"
+                                                    for p, n in m["files"]["created"][:20]) or "(none)"))
+    lines.append("Files it changed most:\n" + ("\n".join(f"- {p} ({n:,} lines changed){_symbols(index, p)}"
+                                                         for p, n in m["files"]["changed"][:12]) or "(none)"))
+    budget = ASK_TOTAL_CHARS
+    for short in keys:
+        c = by.get(short)
+        msg = commit_message(repo, short, 3000)
+        _, diff, _ = git(repo, "show", "--format=", "--stat", "-p", "-U2", short, timeout=60)
+        diff = diff[:min(ASK_DIFF_CHARS, max(budget, 0))]
+        budget -= len(diff)
+        head = f"### Key commit {short}" + (f" ({dt.date.fromtimestamp(c['at'])}, {c['author']})" if c else "")
+        lines.append(f"{head}\nMessage:\n{msg}\nDiff (truncated):\n```diff\n{diff}\n```" if diff else f"{head}\nMessage:\n{msg}")
+    others = [c for c in sorted(m["commits"], key=lambda c: -c["lines"]) if c["short"] not in keys][:30]
+    if others:
+        lines.append("Other commits that week:\n" + "\n".join(f"- {c['short']} {c['subject']}" for c in others))
+    label = f"the milestone “{title}”"
+    return label, "\n\n".join(lines)
