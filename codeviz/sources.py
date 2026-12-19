@@ -159,7 +159,8 @@ def _clone(url: str, clone_dir: Path, emit, update: bool) -> Path:
     if dest.exists():
         if update:
             emit(f"Updating existing clone {dest} …")
-            subprocess.run(["git", "-C", str(dest), "pull", "--ff-only", "--depth", "1"], env=_git_env(),
+            # No --depth: a shallow pull would cut the history between the old and new commits (D-053).
+            subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], env=_git_env(),
                            check=False, capture_output=True, text=True, timeout=600)
         else:
             emit(f"Using existing clone {dest}")

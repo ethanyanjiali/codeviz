@@ -970,6 +970,7 @@ function renderMeta(meta) {
     ${fresh ? `<span class="lm-warn">${outdated ? "indexed by an older version of Codeviz" : "the code changed since it was indexed"}</span><button class="lm-btn primary" id="lmRefresh">${outdated ? "Re-index" : "Refresh code"}</button>` : ""}
     ${old ? `<button class="lm-btn primary" id="lmCurrent">Back to current</button>`
       : `<button class="lm-btn${moved || low ? " primary" : ""}" id="lmRegen" title="Map this level again from the current code; this version is kept in History">Regenerate</button>`}
+    ${state.fresh?.can_pull && !old ? `<button class="lm-btn" id="lmPull" title="${esc(`Get the latest ${state.fresh.upstream} (git pull, fast-forward only), then re-index`)}">Pull</button>` : ""}
     <button class="lm-btn" id="lmHistory" title="Earlier versions of this diagram">History</button>`;
   el.classList.toggle("stale", !!(moved || low || fresh));
   el.title = new Date(meta.created_at * 1000).toLocaleString() + (then ? `\nRevision ${then}` : "")
@@ -977,7 +978,8 @@ function renderMeta(meta) {
   el.classList.remove("hidden");
   $("#lmRegen")?.addEventListener("click", regenerateLevel);
   $("#lmCurrent")?.addEventListener("click", () => openLevel(state.path, { sel: state.sel }));
-  $("#lmRefresh")?.addEventListener("click", refreshCode);
+  $("#lmRefresh")?.addEventListener("click", () => refreshCode());
+  $("#lmPull")?.addEventListener("click", pullCode);
   $("#lmHistory").onclick = (e) => { e.stopPropagation(); toggleHistory(); };
 }
 
@@ -999,23 +1001,43 @@ async function regenerateLevel() {
   openLevel(state.path, { force: true });
 }
 
-async function refreshCode({ quiet = false } = {}) {
-  const btn = $("#lmRefresh");
-  if (btn) { btn.disabled = true; btn.textContent = "Re-reading…"; }
+/* Pull in the app (D-053): fast-forward the checkout to its upstream, re-index, then offer to
+   regenerate this diagram from the new code. */
+async function pullCode() {
+  const f = state.fresh, name = state.trail.length ? state.trail[state.trail.length - 1].name : state.repo.repo_name;
+  if (!confirm(`Pull ${state.repo.repo_name} from ${f.upstream} and re-index it?\n\n`
+    + `Codeviz fast-forwards ${f.branch} only: it never merges, rebases or touches uncommitted changes. Your diagrams and chats are kept.`)) return;
+  const res = await refreshCode({ pull: true, btnId: "lmPull" });
+  if (!res) return;
+  const n = res.pulled?.commits || 0;
+  if (!n) { toast(`${state.repo.repo_name} is already up to date with ${f.upstream}.`); return; }
+  if (state.level && !state.levelVersion
+      && confirm(`Pulled ${n} commit${n === 1 ? "" : "s"} (${res.pulled.before.slice(0, 8)} → ${res.pulled.after.slice(0, 8)}).\n\nRegenerate ${name} from the new code now? This version stays under History.`)) {
+    openLevel(state.path, { force: true });
+  }
+}
+
+async function refreshCode({ quiet = false, pull = undefined, btnId = "lmRefresh" } = {}) {
+  const btn = $("#" + btnId);
+  if (btn) { btn.disabled = true; btn.textContent = pull ? "Pulling…" : "Re-reading…"; }
   try {
-    const res = await waitJob(await api(`/api/repos/${state.repo.id}/refresh`, { method: "POST" }), (log) => {
+    const res = await waitJob(await api(`/api/repos/${state.repo.id}/refresh`, { method: "POST", body: pull === undefined ? {} : { pull } }), (log) => {
       if (btn && log.length) btn.textContent = log[log.length - 1].slice(0, 60);
     });
     state.repo = { ...(await api(`/api/repos/${state.repo.id}`)), backend: state.backend };
     state.fresh = await api(`/api/repos/${state.repo.id}/freshness`).catch(() => null);
     const more = res.files_after !== res.files_before ? `${res.files_before.toLocaleString()} → ${res.files_after.toLocaleString()} files` : `${res.files_after.toLocaleString()} files`;
-    if (res.changed || !quiet) toast(res.changed ? `Re-read the code: ${more}. Regenerate the diagrams you want updated.` : "The code hasn't changed since it was last read.");
+    if (!pull && (res.changed || !quiet)) toast(res.changed ? `Re-read the code: ${more}. Regenerate the diagrams you want updated.` : "The code hasn't changed since it was last read.");
     if (state.level) {                                // coverage is measured against the new index
       try { state.level = await api(`/api/repos/${state.repo.id}/level?path=${encodeURIComponent(state.path)}`); } catch { /* keep */ }
     }
     renderMeta(state.level?.meta);
-    return true;
-  } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = "Re-index"; } return false; }
+    return res;
+  } catch (e) {
+    toast(e.info?.title ? `${e.info.title}. ${e.info.hint || ""}` : e.message);
+    if (btn) { btn.disabled = false; btn.textContent = pull ? "Pull" : "Re-index"; }
+    return false;
+  }
 }
 
 async function toggleHistory() {

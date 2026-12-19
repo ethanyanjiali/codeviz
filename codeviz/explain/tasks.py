@@ -21,6 +21,7 @@ from typing import Callable
 
 from ..indexer import modules_in_scope, outline_for_llm, areas_text, level_coverage
 from ..errors import UserError
+from ..githistory import history_text
 from ..llm import Provider
 from .repo_tools import SHELL_SPEC, TOOL_SPECS, RepoTools
 from .schemas import CodeGuide, Level, Part
@@ -268,18 +269,23 @@ def _caps_note(c: dict) -> str:
 def chat_turn(provider: Provider, index: dict, chain: list[Part], history: list[dict],
               emit: Emit = print, overview: Level | None = None,
               view_chain: list[Part] | None = None, view_level: Level | None = None,
-              capabilities: dict | None = None) -> str:
+              capabilities: dict | None = None, diagram_rev: str | None = None) -> str:
     """Repo-wide chat (chain=[]) also gets `view_chain`/`view_level`: the diagram level the user is
     looking at when they send the message. `capabilities` ({"web","mcp","shell"}) is what the user
     enabled for the chat agent (D-026)."""
     c = capabilities or {}
     tools = RepoTools(index, shell=bool(c.get("shell")))
     specs = TOOL_SPECS + ([SHELL_SPEC] if c.get("shell") else [])
+    # Git history read by Codeviz itself (D-053): "what changed since X" works without a shell.
+    hist = history_text(index["repo"], [("the diagram was drawn", diagram_rev),
+                                        ("the code was last indexed", (index.get("revision") or {}).get("id"))],
+                        str(history[-1].get("content", "")) if history else "")
+    hist = f"\n\n{hist}" if hist else ""
     if not chain:                                   # repo-wide conversation
         context = (f"{_header(index)}\n\n{_overview_text(overview)}\n\n"
                    f"{_view_text(index, view_chain or [], view_level)}\n\n"
                    f"{project_docs(Path(index['repo']), 6000)}\n\n"
-                   f"<repo_outline>\n{outline_for_llm(index, CHAT_OUTLINE_CHARS)}\n</repo_outline>")
+                   f"<repo_outline>\n{outline_for_llm(index, CHAT_OUTLINE_CHARS)}\n</repo_outline>" + hist)
         emit(f"Looking into {index['repo_name']}…")
         return provider.chat(f"{REPO_CHAT_SYSTEM}{_caps_note(c)}\n\n{context}", history, specs, tools.run, emit,
                              workdir=index["repo"], capabilities=c)
@@ -294,6 +300,7 @@ def chat_turn(provider: Provider, index: dict, chain: list[Part], history: list[
         + f"\nPackages: {', '.join(part.packages)}\n\n"
         f"<outline_of_selected_part>\n{outline_for_llm(index, CHAT_OUTLINE_CHARS, part.packages)}\n"
         f"</outline_of_selected_part>"
+        + hist
     )
     emit(f"Looking into {part.name}…")
     return provider.chat(f"{CHAT_SYSTEM}{_caps_note(c)}\n\n{context}", history, specs, tools.run, emit,

@@ -45,6 +45,7 @@ from .codebrowse import (BrowseError, code_refs, definitions, resolve_locator, f
 from .sources import clone_name, is_git_url, normalize_git_url, resolve_source
 from .store import Store, repo_id_for
 from .errors import UserError
+from .githistory import pull as git_pull, pull_status
 from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -166,6 +167,10 @@ class ProviderIn(BaseModel):
         return ProviderConfig(kind=self.kind, model=self.model, base_url=self.base_url or None,
                               api_key=self.api_key or None, api_key_env=self.api_key_env or None,
                               effort=self.effort or None, plugin=self.plugin or None)
+
+
+class RefreshIn(BaseModel):
+    pull: bool | None = None       # None: pull only codebases cloned from a git URL (D-053)
 
 
 class AddRepoIn(BaseModel):
@@ -502,27 +507,32 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 # pick up what newer indexing rules find, even when the code itself is unchanged.
                 "indexer_outdated": version < INDEXER_VERSION, "indexer_version": version,
                 "current_indexer_version": INDEXER_VERSION, "files": index["stats"]["modules"],
-                "can_pull": bool(not remote and is_git_url(store.meta(rid).get("source") or ""))}
+                # D-053: any git checkout with an upstream branch, on this Mac or a dev box.
+                **({"can_pull": bool(ps and ps["upstream"]), "branch": ps["branch"], "upstream": ps["upstream"]}
+                   if (ps := pull_status(index["repo"])) else {"can_pull": False})}
 
     @app.post("/api/repos/{rid}/refresh")
-    def refresh_repo(rid: str):
-        """Re-read the code (D-036): pull first for codebases cloned from a git URL (this Mac only),
-        then re-index. Diagrams are kept; the UI offers to regenerate the ones made from older code."""
+    def refresh_repo(rid: str, body: RefreshIn | None = None):
+        """Re-read the code (D-036), then re-index; diagrams are kept and the UI offers to regenerate
+        the ones made from older code. Pulls first (fast-forward only, D-053) when `pull` is set, or
+        by default for a codebase Codeviz cloned from a git URL on this Mac."""
         need_repo(rid)
         meta = store.meta(rid)
+        want = body.pull if body and body.pull is not None else (not remote and is_git_url(meta.get("source") or ""))
 
         def work(emit):
             before = store.index(rid)
-            src = meta.get("source") or ""
-            if not remote and is_git_url(src):
-                emit(f"Updating {before['repo_name']} from {src}…")
-                resolve_source(src, clone_dir, emit, update=True)
+            pulled = None
+            if want:
+                emit(f"Pulling {before['repo_name']}…")
+                pulled = git_pull(before["repo"], emit)
             emit(f"Re-indexing {before['repo_name']}…")
             after = reindex(rid, emit)
             b, a = (before.get("revision") or {}).get("id"), (after.get("revision") or {}).get("id")
             emit(f"Indexed {after['stats']['modules']:,} files.")
             return {"repo_id": rid, "before": b, "after": a, "changed": b != a or before["stats"] != after["stats"],
-                    "files_before": before["stats"]["modules"], "files_after": after["stats"]["modules"]}
+                    "files_before": before["stats"]["modules"], "files_after": after["stats"]["modules"],
+                    "pulled": pulled}
         return jobs.submit("refresh", "Refreshing code", work).to_dict()
 
     def reattach_chats(rid: str, path: str, old_parts: list[dict], new_parts: list[dict], emit) -> None:
@@ -1390,6 +1400,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             label, ctx = walk_step_context(rid, str(body.about.get("wid", "")), str(body.about.get("step", "")))
             user_msg["about"], user_msg["context"] = label, ctx
         history = [*store.get_chat(rid, body.path)["messages"], user_msg]
+        # The diagram the question is about (the part's level, or the view): its code revision
+        # anchors "what changed since" in the chat's git history (D-053).
+        dpath = (body.path.strip("/").rpartition("/")[0] if chain else (body.view or "").strip("/"))
+        diagram_rev = ((store.get_level(rid, dpath) or {}).get("meta", {}).get("revision") or {}).get("id")
 
         def work(emit):
             provider = provider_factory(cfg)
@@ -1398,7 +1412,7 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                               [{"role": m["role"], "content": (f"<context>\n{m['context']}\n</context>\n\n" if m.get("context") else "")
                                 + m["content"]} for m in history], emit,
                               overview=overview, view_chain=view_chain, view_level=view_level,
-                              capabilities=agent_caps)
+                              capabilities=agent_caps, diagram_rev=diagram_rev)
             model = getattr(provider, "last_model", None) or cfg.model
             used = [k for k, v in agent_caps.items() if v is True]
             if agent_caps.get("command_groups"):

@@ -124,7 +124,10 @@ v0.10.8 published 2026-12-14: D-052 no-code codebases (llm-d) get a clear error 
 v0.10.9 published 2026-12-14: D-052b performance — parsed-index cache in `Store.index()` (treat the
 index as read-only!), memoized level coverage, comparison names from meta.json, Settings → Codebases
 draws at once, smoother panning (rAF camera, visible-only edge animation, no blur while moving).
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.10…).
+v0.10.10 published 2026-12-18: D-053 chat context carries git history (`codeviz/githistory.py`, works
+without Shell); in-app **Pull** (fast-forward only) + re-index + regenerate; URL-clone updates no longer
+`--depth 1`. Timeline of milestones planned in docs/PLAN-timeline.md (main branch, ≤1 milestone/week).
+Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.11…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
