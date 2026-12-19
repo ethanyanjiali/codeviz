@@ -38,6 +38,18 @@ from the code's own history (not from pulls), main branch only, at most one mile
   `POST /timeline/write {provider, force}` is a job; the UI starts it automatically for milestones
   without a write-up and shows progress; **Rewrite** forces all. Real run on Codeviz's own history
   with Claude Code (Opus 5.5): one call, ~5 s, a correct feature-level summary citing real modules.
+- **D-054c (user feedback on 0.10.11):** no raw commits in the card: until the write-up exists it
+  shows only progress; afterwards the summary, why, parts and **Key PRs** (the model's key commits,
+  linked to GitHub PRs via `pr_url` from origin). **Several big updates in one week** stay one
+  milestone (≤1/week), but the write-up now has `features` (one per distinct big update, biggest
+  first, each with its own key commits and its own Ask); `NOTES_VERSION` 2 rewrites older notes.
+  The write-up prompt also carries the full messages of the 6 largest commits (squash merges carry
+  the PR description). **Ask about this** attaches `about: {kind: "milestone", id, feature}`; the
+  server adds `milestone_context()`: the write-up, the key commits' full messages and diffs (5k
+  chars each, 24k total), files created/changed with symbols, other commits, and a brief to explain
+  how it was designed. Real run (Claude Code, Opus 5.5, Codeviz's own history): 41 s, explained the
+  knowledge API's motivation from the design log and walked its code layer by layer. The strip
+  leaves room for the chat and walkthrough panels; the milestone dots no longer touch the card.
 - Not yet: repairing history lost to old `--depth 1` pulls (`history_gap` is reported), diagram as
   of a milestone, MCP/export.
 

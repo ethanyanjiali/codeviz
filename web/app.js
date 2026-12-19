@@ -1668,7 +1668,8 @@ async function sendChat(text) {
   const here = () => panelKey() === path;
   try {
     const job = await api(`/api/repos/${state.repo.id}/chat`, { method: "POST", body: { provider: providerBody(), path, message: text, view: state.path, capabilities: chatCaps(),
-      ...(about ? { about: { wid: about.wid, step: about.step } } : {}) } });
+      ...(about ? { about: about.kind === "milestone" ? { kind: "milestone", id: about.id, feature: about.feature }
+        : { wid: about.wid, step: about.step } } : {}) } });
     if (about) { state.chatAbout = null; renderChatAbout(); }
     const rec = await waitJob(job, (log) => {
       if (!here()) return;
@@ -3155,7 +3156,9 @@ function renderChatAbout() {
   const show = a && panelKey() === a.path;
   el.classList.toggle("hidden", !show);
   if (show) {
-    el.innerHTML = `${icon("route")}<span>About ${esc(a.label)} — the agent gets the step's details and call trail</span><button class="icon-btn sm" title="Ask without it">${icon("x")}</button>`;
+    el.innerHTML = a.kind === "milestone"
+      ? `${icon("timeline")}<span>About ${esc(a.label)} — the agent gets its summary, the key commits with their messages and code changes, and the files it created</span><button class="icon-btn sm" title="Ask without it">${icon("x")}</button>`
+      : `${icon("route")}<span>About ${esc(a.label)} — the agent gets the step's details and call trail</span><button class="icon-btn sm" title="Ask without it">${icon("x")}</button>`;
     $("button", el).onclick = () => { state.chatAbout = null; renderChatAbout(); };
   }
 }
@@ -4051,7 +4054,7 @@ function renderTimeline() {
     : tl.writeErr ? `<span class="tl-status err"><span>Couldn't write the summaries: ${esc(tl.writeErr)}</span><button class="btn sm ghost tl-retry">Try again</button></span>` : "";
   const maxL = Math.max(1, ...d.commits.map((c) => c.lines));
   const ticks = d.commits.map((c) => `<i class="tl-tick" style="left:${x(c.at)};height:${4 + 14 * Math.sqrt(c.lines / maxL)}px" title="${esc(`${c.short} · ${tlDate(c.at)} · ${c.subject}`)}"></i>`).join("");
-  const marks = ms.map((m) => `<button class="tl-mark${m.id === tl.sel ? " on" : ""}" data-id="${esc(m.id)}" style="left:${x(m.end)}" title="${esc(`Week of ${tlDate(m.week_start)}: ${m.ai?.title || m.title}`)}"><span></span></button>`).join("");
+  const marks = ms.map((m) => `<button class="tl-mark${m.id === tl.sel ? " on" : ""}" data-id="${esc(m.id)}" style="left:${x(m.end)}" title="${esc(`Week of ${tlDate(m.week_start)}${m.ai ? `: ${m.ai.title}` : ""}`)}"><span></span></button>`).join("");
   const sel = ms.find((m) => m.id === tl.sel);
   bar.innerHTML = head(`<span class="muted">${note.join(" · ")}</span>${status}`) + `
     <div class="tl-track">
@@ -4073,7 +4076,8 @@ function renderTimeline() {
     cur.style.left = x(tl.at ?? t1);
     cur.querySelector("b").textContent = tl.at ? `as of ${tlDate(tl.at)}` : "";
   };
-  bar.querySelector(".tl-ask")?.addEventListener("click", () => tlAsk(sel));
+  $$(".tl-ask", bar).forEach((b) => b.onclick = () => tlAsk(sel, b.dataset.f === undefined ? null : +b.dataset.f));
+  bar.querySelector(".tl-write")?.addEventListener("click", () => tlWrite(false));
   bar.querySelector(".tl-retry")?.addEventListener("click", () => tlWrite(false));
   bar.querySelector(".tl-rewrite")?.addEventListener("click", () => {
     if (confirm(`Rewrite every milestone summary of ${state.repo.repo_name} with ${$("#modelName")?.textContent || "the current model"}?`)) tlWrite(true);
@@ -4086,23 +4090,31 @@ function renderTimeline() {
 function tlCard(m) {
   const names = Object.fromEntries((state.path === "" && state.level ? state.level.result.parts : []).map((p) => [p.id, p.name]));
   const chip = (id, cls) => `<button class="tl-part ${cls}" data-id="${esc(id)}">${esc(names[id] || id)}</button>`;
-  const ai = m.ai, key = new Set(ai?.key_commits || []);
-  const arcs = m.arcs.map((a) => `<li><b>${esc(a.label)}</b> · ${esc(a.title)}
-      <span class="muted">${tlDate(a.start)}${a.end - a.start > 86400 ? `–${tlDate(a.end)}` : ""} · ${a.lines.toLocaleString()} lines · ${a.commits.length} commit${a.commits.length === 1 ? "" : "s"}</span></li>`).join("");
-  const commits = [...m.commits].sort((a, b) => (key.has(b.short) - key.has(a.short)) || (b.lines - a.lines)).slice(0, 40)
-    .map((c) => `<li class="${key.has(c.short) ? "key" : ""}"><code>${esc(c.short)}</code> ${esc(c.subject)}
-      <span class="muted">${esc(c.author)} · ${tlDate(c.at)} · ${c.lines.toLocaleString()} lines</span></li>`).join("");
+  const ai = m.ai, week = `Week of ${tlDate(m.week_start, true)}`;
+  if (!ai) {                                     // no raw commits: only the model's write-up is shown
+    const body = tl.writing ? `<p class="tl-wait"><i class="tl-spin"></i>Writing this milestone's summary…</p>`
+      : tl.writeErr ? `<p class="msg err">The summary couldn't be written. <button class="btn sm ghost tl-write">Try again</button></p>`
+      : `<p class="muted">No summary yet. <button class="btn sm ghost tl-write">Write it</button></p>`;
+    return `<div class="tl-week">${week}</div>${body}`;
+  }
+  const byShort = Object.fromEntries(m.commits.map((c) => [c.short, c]));
+  const prLink = (c) => c.pr && tl.data.pr_url ? `<a href="${esc(tl.data.pr_url.replace("{n}", c.pr))}" target="_blank" rel="noopener">#${esc(c.pr)}</a>`
+    : c.pr ? `#${esc(c.pr)}` : `<code>${esc(c.short)}</code>`;
+  const prSubject = (c) => esc(c.subject.replace(/\s*\(#\d+\)\s*$/, "").replace(/^Merge pull request #\d+ from \S+\s*/, ""));
+  const keys = [...new Set([...(ai.features || []).flatMap((f) => f.key_commits), ...(ai.key_commits || [])])].filter((k) => byShort[k]).slice(0, 8);
+  const many = (ai.features || []).length > 1;
+  const feats = many ? `<div class="tl-feats">${ai.features.map((f, i) => `<div class="tl-feat">
+      <div><b>${esc(f.title)}</b><span>${esc(f.summary)}</span></div>
+      <button class="btn sm ghost tl-ask" data-f="${i}" title="Ask how this was designed">${icon("chat")} Ask</button></div>`).join("")}</div>` : "";
   const added = m.parts.added, changed = m.parts.changed.filter((p) => !added.includes(p));
-  const body = ai ? `<p class="tl-summary">${esc(ai.summary)}</p>${ai.why ? `<p class="tl-why"><b>Why it matters:</b> ${esc(ai.why)}</p>` : ""}`
-    : `<p class="muted tl-summary">${tl.writing ? "The model is writing this milestone's summary…" : "No AI summary yet."}</p>`;
-  return `<div class="tl-card-head"><div><div class="tl-week">Week of ${tlDate(m.week_start, true)} · ${esc(m.lead)}</div>
-      <div class="tl-title">${esc(ai?.title || m.title)}</div><div class="muted">${esc(m.summary)}</div></div>
-      <span class="tl-acts"><button class="btn sm tl-ask" title="Ask the chat about this milestone">${icon("chat")} Ask about this</button>
-      ${ai ? `<button class="btn sm ghost tl-rewrite" title="Written by ${esc(ai.model || "the model")}. Rewrite every summary with the current model">Rewrite</button>` : ""}</span></div>
-    ${body}
+  return `<div class="tl-card-head"><div><div class="tl-week">${week}${many ? ` · ${ai.features.length} big updates` : ""}</div>
+      <div class="tl-title">${esc(ai.title)}</div></div>
+      <span class="tl-acts"><button class="btn sm tl-ask" title="Ask how this milestone was designed">${icon("chat")} Ask about this</button>
+      <button class="btn sm ghost tl-rewrite" title="Written by ${esc(ai.model || "the model")}. Rewrite every summary with the current model">Rewrite</button></span></div>
+    <p class="tl-summary">${esc(ai.summary)}</p>${ai.why ? `<p class="tl-why"><b>Why it matters:</b> ${esc(ai.why)}</p>` : ""}
+    ${feats}
     ${added.length || changed.length ? `<div class="tl-parts">${added.map((p) => chip(p, "added")).join("")}${changed.map((p) => chip(p, "changed")).join("")}</div>` : ""}
-    <details class="tl-commits"><summary>What was measured: ${m.arcs.length} major change${m.arcs.length === 1 ? "" : "s"}, ${m.commits.length} commit${m.commits.length === 1 ? "" : "s"}${ai?.key_commits?.length ? " (key ones first)" : ""}</summary>
-      <ul class="tl-arcs">${arcs}</ul><ul>${commits}</ul></details>`;
+    ${keys.length ? `<div class="tl-prs"><div class="tl-sub">Key ${tl.data.pr_url ? "PRs" : "changes"}</div><ul>${keys.map((k) => `<li>${prLink(byShort[k])} ${prSubject(byShort[k])}</li>`).join("")}</ul></div>` : ""}`;
 }
 
 // Tint the top-level diagram: the selected milestone's added / changed parts, and (when scrubbed
@@ -4122,13 +4134,15 @@ function tlTint() {
   });
 }
 
-// Ask about a milestone: the chat's git history block (D-053) expands the commit ids it names.
-function tlAsk(m) {
-  if (!m) return;
-  const first = [...m.commits].sort((a, b) => a.at - b.at)[0];
-  const range = first ? ` Its commits start at ${first.short}; the largest are ${m.commits.slice().sort((a, b) => b.lines - a.lines).slice(0, 3).map((c) => c.short).join(", ")}.` : "";
+// Ask about a milestone (or one of its big updates): the whole-codebase chat opens with the milestone
+// attached; the backend adds its write-up, key commits' messages and diffs, and created files (D-054c).
+function tlAsk(m, feature = null) {
+  if (!m?.ai) return;
+  const f = feature != null ? m.ai.features?.[feature] : null, title = (f || m.ai).title;
   openRepoPanel("chat");
-  $("#chatInput").value = `Explain the milestone in the week of ${tlDate(m.week_start, true)}: "${m.ai?.title || m.title}" (${m.lead}). What did it add or change, how does it fit the architecture, and why does it matter?${range}`;
+  state.chatAbout = { path: "", kind: "milestone", id: m.id, feature, label: `the milestone “${title}”` };
+  renderChatAbout();
+  $("#chatInput").value = `How did “${title}” get designed and built? Walk me through the problem it solves, the design choices, and the main code.`;
   autosize();
   $("#chatInput").focus();
 }

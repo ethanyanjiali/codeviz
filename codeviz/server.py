@@ -47,7 +47,7 @@ from .sources import clone_name, is_git_url, normalize_git_url, resolve_source
 from .store import Store, repo_id_for
 from .errors import UserError
 from .githistory import pull as git_pull, pull_status
-from .timeline import TIMELINE_VERSION, build as build_timeline, milestone_sig, write_milestones
+from .timeline import TIMELINE_VERSION, build as build_timeline, milestone_context, milestone_sig, write_milestones
 from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -219,7 +219,7 @@ class ChatIn(BaseModel):
     view: str = ""                 # repo-wide chat: the diagram level the user is looking at
     capabilities: dict = {}        # chat agent: {"web", "mcp", "shell"} (D-026)
     message: str
-    about: dict | None = None      # D-040c: {"wid", "step"} — the walkthrough step this question is about
+    about: dict | None = None      # D-040c {"wid", "step"}: a walkthrough step; D-054c {"kind": "milestone", "id", "feature"}
 
 
 def _ant_signed_in() -> bool:
@@ -555,6 +555,15 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
               for m in tl.get("milestones", [])]
         return {**tl, "milestones": ms, "pending": sum(1 for m in ms if "ai" not in m)}
 
+    def milestone_ask_context(rid: str, mid: str, feature) -> tuple[str, str]:
+        tl, parts = measured_timeline(rid)
+        m = next((x for x in with_notes(rid, tl)["milestones"] if x["id"] == mid), None)
+        if not m:
+            raise UserError("That milestone isn't in the timeline any more", "Open the timeline again.", kind="timeline")
+        index = store.index(rid)
+        return milestone_context(Path(index["repo"]), tl, m, index, {p["id"]: p["name"] for p in parts},
+                                 int(feature) if isinstance(feature, (int, str)) and str(feature).isdigit() else None)
+
     @app.get("/api/repos/{rid}/timeline")
     def repo_timeline(rid: str):
         """How the codebase evolved since Codeviz first saw it: weekly milestones from the main
@@ -575,7 +584,8 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
             if pending:
                 provider = provider_factory(cfg)
                 model = getattr(provider, "last_model", None) or cfg.model
-                new = write_milestones(provider, tl, store.index(rid), parts, pending, emit)
+                new = write_milestones(provider, tl, store.index(rid), parts, pending, emit,
+                                       repo=Path(store.index(rid)["repo"]))
                 model = getattr(provider, "last_model", None) or model
                 notes.update({k: {**v, "model": model, "written_at": time.time()} for k, v in new.items()})
                 store._write(store.root / "repos" / rid / "timeline-notes.json", notes)
@@ -1467,7 +1477,10 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
         user_msg = {"role": "user", "content": body.message.strip(), "at": time.time()}   # D-051
         if not chain and body.view:
             user_msg["view"] = body.view              # shown in the UI as "asked while viewing …"
-        if body.about:                                # a walkthrough step: its full content goes along
+        if body.about and body.about.get("kind") == "milestone":     # a timeline milestone (D-054c)
+            label, ctx = milestone_ask_context(rid, str(body.about.get("id", "")), body.about.get("feature"))
+            user_msg["about"], user_msg["context"] = label, ctx
+        elif body.about:                              # a walkthrough step: its full content goes along
             label, ctx = walk_step_context(rid, str(body.about.get("wid", "")), str(body.about.get("step", "")))
             user_msg["about"], user_msg["context"] = label, ctx
         history = [*store.get_chat(rid, body.path)["messages"], user_msg]

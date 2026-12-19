@@ -128,7 +128,9 @@ def test_ai_writes_milestones_once_checked_against_the_measurements(tmp_path):
     fake.responses["MilestoneNotes"] = {"milestones": [
         {"id": week1["id"], "title": "Disaggregated prefill and decode",
          "summary": "Adds app/disagg with separate prefill and decode stages.", "why": "Scales the two phases apart.",
-         "parts": ["disagg", "made-up"], "key_commits": [prefill + "ffff", "0000000"]},
+         "parts": ["disagg", "made-up"], "key_commits": [prefill + "ffff", "0000000"],
+         "features": [{"title": "Prefill stage", "summary": "Adds prefill.py.", "key_commits": [prefill]},
+                      {"title": "Decode stage", "summary": "Adds decode.py.", "key_commits": ["nothere1"]}]},
         {"id": week3["id"], "title": "Engine scheduler rewrite", "summary": "Rewrites the engine.",
          "why": "Faster scheduling.", "parts": ["engine"], "key_commits": []},
         {"id": "1999-W01", "title": "invented", "summary": "", "why": "", "parts": [], "key_commits": []}]}
@@ -141,9 +143,34 @@ def test_ai_writes_milestones_once_checked_against_the_measurements(tmp_path):
     call = [x for x in fake.calls if x["op"] == "structured"][-1]
     assert "Add disaggregated prefill (#10)" in call["user"] and "app/disagg/prefill.py" in call["user"]
     assert "functions: p0" in call["user"]                     # symbols of the created files
+    assert [f["title"] for f in a1["features"]] == ["Prefill stage", "Decode stage"]
+    assert a1["features"][0]["key_commits"] == [prefill] and a1["features"][1]["key_commits"] == []
+    assert "Messages of the largest commits" in call["user"]
+    # Ask about one big update: the agent gets the write-up, the key commit's message and its diff (D-054c)
+    fake.reply = "designed like so"
+    j = c.post(f"/api/repos/{rid}/chat", json={"provider": provider, "path": "", "message": "How was it designed?",
+                                                "about": {"kind": "milestone", "id": week1["id"], "feature": 0}}).json()
+    wait(c, j)
+    sent = [x for x in fake.calls if x["op"] == "chat"][-1]["history"][-1]["content"]
+    assert "Feature: Prefill stage" in sent and f"Key commit {prefill}" in sent
+    assert "+def p0():" in sent and "app/disagg/prefill.py" in sent
+    chat = c.get(f"/api/repos/{rid}/chat?path=").json()
+    assert chat["messages"][0]["about"] == "the milestone “Prefill stage”"
     n = len(fake.calls)
     assert c.get(f"/api/repos/{rid}/timeline").json()["milestones"][0]["ai"]["title"] == a1["title"]
     wait(c, c.post(f"/api/repos/{rid}/timeline/write", json={"provider": provider}).json())
     assert len(fake.calls) == n                                  # nothing pending: no model call
     wait(c, c.post(f"/api/repos/{rid}/timeline/write", json={"provider": provider, "force": True}).json())
     assert len(fake.calls) == n + 1
+
+
+def test_pr_links_only_for_github(tmp_path):
+    from codeviz.timeline import pr_url_template
+    r, _ = make_repo(tmp_path)
+    assert pr_url_template(r) is None
+    g(r, "remote", "add", "origin", "git@github.com:vllm-project/vllm.git")
+    assert pr_url_template(r) == "https://github.com/vllm-project/vllm/pull/{n}"
+    g(r, "remote", "set-url", "origin", "https://github.com/a/b")
+    assert pr_url_template(r) == "https://github.com/a/b/pull/{n}"
+    g(r, "remote", "set-url", "origin", "https://gitlab.com/a/b.git")
+    assert pr_url_template(r) is None
