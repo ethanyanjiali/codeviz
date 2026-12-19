@@ -105,8 +105,12 @@ class Store:
     def save_repo(self, meta: dict, index: dict) -> str:
         rid = repo_id_for(index["repo"])
         d = self._dir(rid)
+        old = self._read(d / "meta.json") if (d / "meta.json").exists() else None
+        # The revision Codeviz first saw: where the timeline starts (D-054). Kept across re-indexes.
+        first = (old or {}).get("first_revision") or (meta.get("first_revision")) \
+            or ((old or {}).get("revision") or {}).get("id") or (index.get("revision") or {}).get("id")
         self._write(d / "index.json", index)
-        self._write(d / "meta.json", {**meta, "id": rid, "repo_name": index["repo_name"],
+        self._write(d / "meta.json", {**meta, "first_revision": first, "id": rid, "repo_name": index["repo_name"],
                                       "path": index["repo"], "indexed_at": time.time(),
                                       "stats": index["stats"], "languages": index["languages"],
                                       "revision": index.get("revision")})

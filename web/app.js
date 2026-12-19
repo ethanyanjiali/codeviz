@@ -42,6 +42,7 @@ const ICON_PATHS = {
   export: '<path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
   compare: '<rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/>',
+  timeline: '<path d="M3 12h18"/><circle cx="7" cy="12" r="2"/><circle cx="14" cy="12" r="2"/><path d="M7 7v3M14 14v3M19 9v6"/>',
   route: '<circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
@@ -673,6 +674,7 @@ async function selectRepo(id, path = "", sel = null, backend = null) {
   state.backend = b;
   if (state.mbackend !== b) await useMachine(b);   // Model / Chat agent settings follow the machine
   state.repo = await api(`/api/repos/${id}`);
+  if (tl.open && tl.repo !== id) openTimeline();       // follow the codebase (D-054)
   state.repo.backend = b;
   state.fresh = null;
   api(`/api/repos/${id}/freshness`).then((f) => {     // has the code moved on since it was read? (D-036)
@@ -902,6 +904,7 @@ function renderLevel(rec, enter) {
   bindNodes(level, externals);
   fit(false);
   if (enter) enterAnimation();
+  if (tl.open) tlTint();
 }
 
 function smoothPath(pts) {
@@ -1146,7 +1149,8 @@ function viewport() {
   const panelOpen = $("#panel").classList.contains("open");
   // The walkthrough panel sits on the LEFT (D-040d), so the component panel/chat can stay open on the right.
   const walkOpen = !$("#walkBar").classList.contains("hidden");
-  const left = walkOpen ? 16 + 460 + 24 : 24, top = 76, right = innerWidth - (panelOpen ? panelWidth() + 40 : 24), bottom = innerHeight - 24;
+  const tlBar = $("#tlBar"), tlH = tlBar.classList.contains("hidden") ? 0 : tlBar.offsetHeight + 16;   // timeline strip (D-054)
+  const left = walkOpen ? 16 + 460 + 24 : 24, top = 76, right = innerWidth - (panelOpen ? panelWidth() + 40 : 24), bottom = innerHeight - 24 - tlH;
   return { left, top, w: right - left, h: bottom - top };
 }
 
@@ -3158,6 +3162,7 @@ function renderChatAbout() {
 
 
 function wireWalkthroughs() {
+  $("#timelineBtn").onclick = (e) => { e.stopPropagation(); tl.open ? closeTimeline() : openTimeline(); };
   $("#walkBtn").onclick = (e) => {
     e.stopPropagation();
     if (!state.repo) return;
@@ -3956,3 +3961,174 @@ function wire() {
   else if (state.repos.length) await selectRepo(state.repos[0].id, "", null, state.repos[0].backend);
   else $("#hero").classList.remove("hidden");
 })();
+
+
+/* ------------------------------------------------------------ timeline (D-054)
+   How the codebase evolved since Codeviz first saw it: weekly milestones from the main branch's
+   commits, drawn as a strip under the diagram. Selecting a milestone tints the top-level parts it
+   added / changed; scrubbing dims parts that didn't exist yet. */
+const tl = { open: false, data: null, sel: null, at: null, repo: null, writing: null, writeErr: null };
+const tlDate = (t, y) => new Date(t * 1000).toLocaleDateString(undefined, y ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" });
+
+async function openTimeline() {
+  if (!state.repo) return toast("Open a codebase first.");
+  const bar = $("#tlBar");
+  tl.open = true; tl.sel = null; tl.at = null; tl.repo = state.repo.id;
+  $("#timelineBtn").classList.add("on");
+  bar.classList.remove("hidden");
+  bar.innerHTML = `<div class="tl-head"><b>Timeline</b><span class="muted">Reading the history…</span>
+    <button class="icon-btn sm tl-close" title="Close">${icon("x")}</button></div>`;
+  bar.querySelector(".tl-close").onclick = closeTimeline;
+  try { tl.data = await api(`/api/repos/${state.repo.id}/timeline`); }
+  catch (e) { if (tl.open) bar.innerHTML = `<div class="tl-head"><b>Timeline</b><span class="msg err">${esc(e.message)}</span><button class="icon-btn sm tl-close">${icon("x")}</button></div>`; bar.querySelector(".tl-close").onclick = closeTimeline; return; }
+  if (!tl.open || tl.repo !== state.repo?.id) return;
+  const ms = tl.data.milestones || [];
+  if (ms.length) tl.sel = ms[ms.length - 1].id;
+  tl.writing = null; tl.writeErr = null;
+  renderTimeline();
+  if (tl.data.pending) tlWrite(false);             // AI write-ups for milestones that have none (D-054b)
+}
+
+// The model reads each milestone's measurements (commits, parts, files and their symbols) and
+// writes its title, summary and why it matters. Only milestones without a write-up, unless forced.
+async function tlWrite(force) {
+  const rid = tl.repo;
+  tl.writing = `Writing milestone summaries with ${$("#modelName")?.textContent || "the model"}…`; tl.writeErr = null;
+  renderTimeline();
+  try {
+    const job = await api(`/api/repos/${rid}/timeline/write`, { method: "POST", body: { provider: providerBody(), force } });
+    const res = await waitJob(job, (log) => {
+      const last = [...log].reverse().find((l) => l && !l.startsWith("Traceback"));
+      const el = $("#tlBar .tl-status span");
+      if (last && el) el.textContent = last;
+    });
+    if (!tl.open || tl.repo !== rid) return;
+    tl.data = res; tl.writing = null;
+  } catch (e) {
+    if (!tl.open || tl.repo !== rid) return;
+    tl.writing = null; tl.writeErr = e.info?.title ? `${e.info.title}. ${e.info.hint || ""}` : e.message;
+  }
+  renderTimeline();
+}
+
+// Keep the zoom controls, info pill and diagram above the strip whenever its height changes
+// (re-render, a commit list opened or closed, window resize).
+let tlObserver = null;
+function tlWatchHeight() {
+  const bar = $("#tlBar");
+  if (tlObserver) return;
+  tlObserver = new ResizeObserver(() => {
+    if (!tl.open) return;
+    const h = `${bar.offsetHeight + 12}px`;
+    if (document.body.style.getPropertyValue("--tl-h") === h) return;
+    document.body.style.setProperty("--tl-h", h);
+    fit(true);
+  });
+  tlObserver.observe(bar);
+}
+
+function closeTimeline() {
+  tl.open = false; tl.data = null; tl.sel = null; tl.at = null;
+  $("#tlBar").classList.add("hidden");
+  $("#timelineBtn").classList.remove("on");
+  document.body.style.removeProperty("--tl-h");
+  fit(true);
+  tlTint();
+}
+
+function renderTimeline() {
+  const d = tl.data, bar = $("#tlBar");
+  const head = (msg) => `<div class="tl-head"><b>How ${esc(state.repo.repo_name)} evolved</b>${msg}
+    <button class="icon-btn sm tl-close" title="Close">${icon("x")}</button></div>`;
+  if (!d.available) { bar.innerHTML = head(`<span class="muted">${esc(d.reason)}</span>`); bar.querySelector(".tl-close").onclick = closeTimeline; return; }
+  const b = d.baseline, h = d.head, ms = d.milestones || [];
+  const t0 = b.at, t1 = Math.max(h.at, t0 + 86400), x = (t) => `${((t - t0) / (t1 - t0)) * 100}%`;
+  const note = [`${d.commits.length.toLocaleString()} commit${d.commits.length === 1 ? "" : "s"} on ${esc(d.branch || "HEAD")} since ${b.how === "first clone" ? "the first clone" : "it was first indexed"}`,
+    ms.length ? `${ms.length} milestone${ms.length === 1 ? "" : "s"} (at most one a week)` : "no major changes yet"];
+  if (b.history_gap) note.push("some history was lost by an older Codeviz update; it starts later than the first clone");
+  if (!d.has_diagram) note.push("generate the diagram to see which parts changed");
+  const status = tl.writing ? `<span class="tl-status"><i class="tl-spin"></i><span>${esc(tl.writing)}</span></span>`
+    : tl.writeErr ? `<span class="tl-status err"><span>Couldn't write the summaries: ${esc(tl.writeErr)}</span><button class="btn sm ghost tl-retry">Try again</button></span>` : "";
+  const maxL = Math.max(1, ...d.commits.map((c) => c.lines));
+  const ticks = d.commits.map((c) => `<i class="tl-tick" style="left:${x(c.at)};height:${4 + 14 * Math.sqrt(c.lines / maxL)}px" title="${esc(`${c.short} · ${tlDate(c.at)} · ${c.subject}`)}"></i>`).join("");
+  const marks = ms.map((m) => `<button class="tl-mark${m.id === tl.sel ? " on" : ""}" data-id="${esc(m.id)}" style="left:${x(m.end)}" title="${esc(`Week of ${tlDate(m.week_start)}: ${m.ai?.title || m.title}`)}"><span></span></button>`).join("");
+  const sel = ms.find((m) => m.id === tl.sel);
+  bar.innerHTML = head(`<span class="muted">${note.join(" · ")}</span>${status}`) + `
+    <div class="tl-track">
+      <span class="tl-end l">${tlDate(b.at, true)}<small>${esc(b.short)} · ${b.how}</small></span>
+      <div class="tl-line">${ticks}${marks}<i class="tl-cursor${tl.at == null ? " hidden" : ""}" style="left:${x(tl.at ?? t1)}"><b>${tl.at == null ? "" : tlDate(tl.at)}</b></i><input type="range" class="tl-scrub" min="${t0}" max="${t1}" step="3600" value="${tl.at ?? t1}" title="Drag to see the codebase as of a date"></div>
+      <span class="tl-end r">${tlDate(h.at, true)}<small>${esc(h.short)} · now</small></span>
+    </div>
+    <div class="tl-card">${sel ? tlCard(sel) : `<p class="muted">${ms.length ? "Pick a milestone." : "No week since the start had a major change: new areas, large reworks of a part, or very large commits."}</p>`}</div>`;
+  hydrateIcons(bar);
+  bar.querySelector(".tl-close").onclick = closeTimeline;
+  $$(".tl-mark", bar).forEach((el) => el.onclick = () => { tl.sel = tl.sel === el.dataset.id ? null : el.dataset.id; renderTimeline(); });
+  const scrub = bar.querySelector(".tl-scrub");
+  const cur = bar.querySelector(".tl-cursor");
+  scrub.oninput = () => {
+    tl.at = +scrub.value >= t1 - 3600 ? null : +scrub.value;
+    tlTint();
+    scrub.title = tl.at ? `As of ${tlDate(tl.at, true)}` : "Now";
+    cur.classList.toggle("hidden", tl.at == null);
+    cur.style.left = x(tl.at ?? t1);
+    cur.querySelector("b").textContent = tl.at ? `as of ${tlDate(tl.at)}` : "";
+  };
+  bar.querySelector(".tl-ask")?.addEventListener("click", () => tlAsk(sel));
+  bar.querySelector(".tl-retry")?.addEventListener("click", () => tlWrite(false));
+  bar.querySelector(".tl-rewrite")?.addEventListener("click", () => {
+    if (confirm(`Rewrite every milestone summary of ${state.repo.repo_name} with ${$("#modelName")?.textContent || "the current model"}?`)) tlWrite(true);
+  });
+  tlWatchHeight();
+  $$(".tl-part", bar).forEach((el) => el.onclick = () => { if (state.path === "") selectPart(el.dataset.id); });
+  tlTint();
+}
+
+function tlCard(m) {
+  const names = Object.fromEntries((state.path === "" && state.level ? state.level.result.parts : []).map((p) => [p.id, p.name]));
+  const chip = (id, cls) => `<button class="tl-part ${cls}" data-id="${esc(id)}">${esc(names[id] || id)}</button>`;
+  const ai = m.ai, key = new Set(ai?.key_commits || []);
+  const arcs = m.arcs.map((a) => `<li><b>${esc(a.label)}</b> · ${esc(a.title)}
+      <span class="muted">${tlDate(a.start)}${a.end - a.start > 86400 ? `–${tlDate(a.end)}` : ""} · ${a.lines.toLocaleString()} lines · ${a.commits.length} commit${a.commits.length === 1 ? "" : "s"}</span></li>`).join("");
+  const commits = [...m.commits].sort((a, b) => (key.has(b.short) - key.has(a.short)) || (b.lines - a.lines)).slice(0, 40)
+    .map((c) => `<li class="${key.has(c.short) ? "key" : ""}"><code>${esc(c.short)}</code> ${esc(c.subject)}
+      <span class="muted">${esc(c.author)} · ${tlDate(c.at)} · ${c.lines.toLocaleString()} lines</span></li>`).join("");
+  const added = m.parts.added, changed = m.parts.changed.filter((p) => !added.includes(p));
+  const body = ai ? `<p class="tl-summary">${esc(ai.summary)}</p>${ai.why ? `<p class="tl-why"><b>Why it matters:</b> ${esc(ai.why)}</p>` : ""}`
+    : `<p class="muted tl-summary">${tl.writing ? "The model is writing this milestone's summary…" : "No AI summary yet."}</p>`;
+  return `<div class="tl-card-head"><div><div class="tl-week">Week of ${tlDate(m.week_start, true)} · ${esc(m.lead)}</div>
+      <div class="tl-title">${esc(ai?.title || m.title)}</div><div class="muted">${esc(m.summary)}</div></div>
+      <span class="tl-acts"><button class="btn sm tl-ask" title="Ask the chat about this milestone">${icon("chat")} Ask about this</button>
+      ${ai ? `<button class="btn sm ghost tl-rewrite" title="Written by ${esc(ai.model || "the model")}. Rewrite every summary with the current model">Rewrite</button>` : ""}</span></div>
+    ${body}
+    ${added.length || changed.length ? `<div class="tl-parts">${added.map((p) => chip(p, "added")).join("")}${changed.map((p) => chip(p, "changed")).join("")}</div>` : ""}
+    <details class="tl-commits"><summary>What was measured: ${m.arcs.length} major change${m.arcs.length === 1 ? "" : "s"}, ${m.commits.length} commit${m.commits.length === 1 ? "" : "s"}${ai?.key_commits?.length ? " (key ones first)" : ""}</summary>
+      <ul class="tl-arcs">${arcs}</ul><ul>${commits}</ul></details>`;
+}
+
+// Tint the top-level diagram: the selected milestone's added / changed parts, and (when scrubbed
+// back) dim the parts that didn't exist yet.
+function tlTint() {
+  const nodes = $$("#nodes .node:not(.ext)");
+  nodes.forEach((n) => n.classList.remove("tl-added", "tl-changed", "tl-future"));
+  document.body.classList.toggle("tl-on", !!tl.open && !!tl.data?.available);
+  if (!tl.open || !tl.data?.available || state.path !== "") return;
+  const m = (tl.data.milestones || []).find((x) => x.id === tl.sel);
+  const appear = tl.data.parts_appear || {};
+  nodes.forEach((n) => {
+    const id = n.dataset.id;
+    if (tl.at != null && appear[id] != null && appear[id] > tl.at) n.classList.add("tl-future");
+    else if (m?.parts.added.includes(id)) n.classList.add("tl-added");
+    else if (m?.parts.changed.includes(id)) n.classList.add("tl-changed");
+  });
+}
+
+// Ask about a milestone: the chat's git history block (D-053) expands the commit ids it names.
+function tlAsk(m) {
+  if (!m) return;
+  const first = [...m.commits].sort((a, b) => a.at - b.at)[0];
+  const range = first ? ` Its commits start at ${first.short}; the largest are ${m.commits.slice().sort((a, b) => b.lines - a.lines).slice(0, 3).map((c) => c.short).join(", ")}.` : "";
+  openRepoPanel("chat");
+  $("#chatInput").value = `Explain the milestone in the week of ${tlDate(m.week_start, true)}: "${m.ai?.title || m.title}" (${m.lead}). What did it add or change, how does it fit the architecture, and why does it matter?${range}`;
+  autosize();
+  $("#chatInput").focus();
+}

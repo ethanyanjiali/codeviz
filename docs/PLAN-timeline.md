@@ -1,4 +1,4 @@
-# Plan: a timeline of how the codebase evolved (proposed, not started)
+# Plan: a timeline of how the codebase evolved (phase 1 + AI write-ups built: D-054, D-054b)
 
 Goal: starting from the revision Codeviz first saw, show how the codebase evolved, with one
 milestone per major update in the code's own history (a big feature, a rework, a removal), so the

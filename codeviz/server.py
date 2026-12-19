@@ -11,6 +11,7 @@ Run: `uv run codeviz` (see codeviz/__main__.py) or `uv run uvicorn codeviz.serve
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import shutil
 import time
@@ -46,6 +47,7 @@ from .sources import clone_name, is_git_url, normalize_git_url, resolve_source
 from .store import Store, repo_id_for
 from .errors import UserError
 from .githistory import pull as git_pull, pull_status
+from .timeline import TIMELINE_VERSION, build as build_timeline, milestone_sig, write_milestones
 from .remote import FEATURES, OPEN_PATHS, PROTOCOL, TOKEN_HEADER, RemoteConfig, TokenGate
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -167,6 +169,11 @@ class ProviderIn(BaseModel):
         return ProviderConfig(kind=self.kind, model=self.model, base_url=self.base_url or None,
                               api_key=self.api_key or None, api_key_env=self.api_key_env or None,
                               effort=self.effort or None, plugin=self.plugin or None)
+
+
+class TimelineWriteIn(BaseModel):
+    provider: ProviderIn
+    force: bool = False
 
 
 class RefreshIn(BaseModel):
@@ -510,6 +517,70 @@ def create_app(store: Store, jobs: JobManager, clone_dir: str | Path,
                 # D-053: any git checkout with an upstream branch, on this Mac or a dev box.
                 **({"can_pull": bool(ps and ps["upstream"]), "branch": ps["branch"], "upstream": ps["upstream"]}
                    if (ps := pull_status(index["repo"])) else {"can_pull": False})}
+
+    def measured_timeline(rid: str) -> tuple[dict, list[dict]]:
+        """The measured timeline (D-054), cached until HEAD, the index or the top diagram changes,
+        and the top-level parts it maps to."""
+        index, meta = store.index(rid), store.meta(rid)
+        repo = Path(index["repo"])
+        top = store.get_level(rid, "")
+        parts = (top or {}).get("result", {}).get("parts", [])
+        head = vcs_revision(repo) if repo.is_dir() else None
+        key = [TIMELINE_VERSION, (head or {}).get("id"), list(store.index_key(rid) or []),
+               (top or {}).get("created_at"), meta.get("first_revision")]
+        cache = store.root / "repos" / rid / "timeline.json"
+        try:
+            rec = json.loads(cache.read_text())
+            if rec.get("key") == key:
+                return rec["timeline"], parts
+        except (OSError, ValueError):
+            pass
+        recorded = [(index.get("revision") or {}).get("id")] + [
+            (v.get("revision") or {}).get("id") for v in store.level_versions(rid, "")]
+        tl = build_timeline(repo, index, parts, meta, [r for r in recorded if r])
+        tl["has_diagram"] = bool(top)
+        store._write(cache, {"key": key, "timeline": tl})
+        return tl, parts
+
+    def timeline_notes(rid: str) -> dict:
+        try:
+            return json.loads((store.root / "repos" / rid / "timeline-notes.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def with_notes(rid: str, tl: dict) -> dict:
+        """Merge the AI write-ups (D-054b) into the measured milestones; `pending` = not written yet."""
+        notes = timeline_notes(rid)
+        ms = [{**m, **({"ai": notes[sig]} if (sig := milestone_sig(m)) in notes else {})}
+              for m in tl.get("milestones", [])]
+        return {**tl, "milestones": ms, "pending": sum(1 for m in ms if "ai" not in m)}
+
+    @app.get("/api/repos/{rid}/timeline")
+    def repo_timeline(rid: str):
+        """How the codebase evolved since Codeviz first saw it: weekly milestones from the main
+        branch's commits (D-054), with the model's write-ups where they exist (D-054b)."""
+        need_repo(rid)
+        return with_notes(rid, measured_timeline(rid)[0])
+
+    @app.post("/api/repos/{rid}/timeline/write")
+    def write_timeline(rid: str, body: TimelineWriteIn):
+        """Have the model write up the milestones that have no write-up yet (all with `force`)."""
+        need_repo(rid)
+        cfg = provider_cfg(body.provider)
+
+        def work(emit):
+            tl, parts = measured_timeline(rid)
+            notes = {} if body.force else timeline_notes(rid)
+            pending = [m for m in tl.get("milestones", []) if milestone_sig(m) not in notes]
+            if pending:
+                provider = provider_factory(cfg)
+                model = getattr(provider, "last_model", None) or cfg.model
+                new = write_milestones(provider, tl, store.index(rid), parts, pending, emit)
+                model = getattr(provider, "last_model", None) or model
+                notes.update({k: {**v, "model": model, "written_at": time.time()} for k, v in new.items()})
+                store._write(store.root / "repos" / rid / "timeline-notes.json", notes)
+            return with_notes(rid, tl)
+        return jobs.submit("timeline", "Writing the timeline", work).to_dict()
 
     @app.post("/api/repos/{rid}/refresh")
     def refresh_repo(rid: str, body: RefreshIn | None = None):

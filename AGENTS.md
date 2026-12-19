@@ -127,7 +127,11 @@ draws at once, smoother panning (rAF camera, visible-only edge animation, no blu
 v0.10.10 published 2026-12-18: D-053 chat context carries git history (`codeviz/githistory.py`, works
 without Shell); in-app **Pull** (fast-forward only) + re-index + regenerate; URL-clone updates no longer
 `--depth 1`. Timeline of milestones planned in docs/PLAN-timeline.md (main branch, ≤1 milestone/week).
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.11…).
+v0.10.11 published 2026-12-18: D-054 timeline (`codeviz/timeline.py`, `GET /api/repos/{rid}/timeline`, Timeline
+strip): weekly milestones measured from main-branch commits since the baseline (`meta.first_revision` recorded),
+each written up by the model (D-054b: `POST /timeline/write`, `timeline-notes.json`, Rewrite). Next per
+docs/PLAN-timeline.md: repair history lost to old `--depth 1` pulls, diagram as of a milestone, MCP/export.
+Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.10.12…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized

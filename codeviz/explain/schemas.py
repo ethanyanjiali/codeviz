@@ -83,3 +83,18 @@ class Level(_Strict):
     parts: list[Part]
     links: list[Link]
     external_links: list[ExternalLink]   # always empty at the top level
+
+
+# ---- timeline (D-054b): the model's write-up of measured milestones
+
+class MilestoneNote(_Strict):
+    id: str                     # the milestone id it describes (e.g. "2026-W50")
+    title: str                  # the feature or change, like a release-note headline (<= 8 words)
+    summary: str                # 2-3 sentences: what it added or changed, in architectural terms
+    why: str                    # 1 sentence: why it matters for someone working on the codebase
+    parts: list[str]            # diagram part ids it affects most
+    key_commits: list[str]      # 1-5 short hashes of the commits that carried it
+
+
+class MilestoneNotes(_Strict):
+    milestones: list[MilestoneNote]
