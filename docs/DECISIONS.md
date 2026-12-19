@@ -6,6 +6,43 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-054 · 2026-12-18 · Timeline phase 1: weekly milestones from the main branch, no AI
+
+docs/PLAN-timeline.md, decided with the user: start where Codeviz first saw the code, milestones
+from the code's own history (not from pulls), main branch only, at most one milestone per week.
+- `codeviz/timeline.py` `build()`: baseline = shallow-clone boundary, else `meta.first_revision`
+  (now recorded by `Store.save_repo` and kept across re-indexes), else the oldest recorded revision
+  in this branch's history. Commits = `git log --first-parent --diff-merges=first-parent --numstat
+  --summary base..HEAD` (a merged PR is one unit; cap 5000).
+- Changed files map to top-level parts through their packages. Arcs: a **new area** (folder ≤2 deep
+  absent at the baseline; spans weeks, ends after a 14-day pause), **existing-part work per week**
+  (a part touched daily would otherwise be one endless arc), or **one very large commit** (≥2000
+  lines over >2 keys). Major = new area ≥200 lines, part ≥max(400 lines, 3% of the part), any large
+  commit. Major arcs go to the ISO week they finished; one milestone per week, titled by the
+  biggest commit of its biggest arc ("began <date>" when it started earlier). Parts are `added`
+  when ≥50% of their current lines are in files the milestone created, else `changed`;
+  `parts_appear` = when ≥50% of a part's lines first existed (null = at the baseline).
+- `GET /api/repos/{rid}/timeline`, cached in `repos/<id>/timeline.json` keyed by HEAD, index, top
+  diagram and first revision. ~1 s for Codeviz's own 27 commits.
+- UI: top-bar Timeline button → strip under the diagram (commit ticks by size, milestone markers,
+  scrub to dim parts not there yet), milestone card (arcs, parts, the 40 largest commits),
+  green/amber tint on the top level, **Ask about this** pre-fills the chat with the commit ids
+  (which D-053 expands into exact history). The diagram fits above the strip.
+- **AI write-ups (D-054b, shipped with phase 1 at the user's request: "the whole point of Codeviz is
+  to use AI to help understand the code").** `write_milestones()` sends each milestone's measurements
+  (major changes, parts touched, commit subjects largest first, files created/changed with their
+  doc line, classes and functions from the index) with the top-level diagram to `structured()` →
+  `MilestoneNotes` {title (release-note headline), summary, why, parts, key_commits}; batches of 6;
+  cited parts/commits are validated (commit ids by prefix). Stored in `timeline-notes.json` keyed by
+  `milestone_sig` (week + commit list), so a write-up is reused until its commits change.
+  `POST /timeline/write {provider, force}` is a job; the UI starts it automatically for milestones
+  without a write-up and shows progress; **Rewrite** forces all. Real run on Codeviz's own history
+  with Claude Code (Opus 5.5): one call, ~5 s, a correct feature-level summary citing real modules.
+- Not yet: repairing history lost to old `--depth 1` pulls (`history_gap` is reported), diagram as
+  of a milestone, MCP/export.
+
+---
+
 ## D-053 · 2026-12-18 · Chat knows the git history; pull from inside the app
 
 Asked "what changed since 343d4262", the chat agent (Shell off, the default) had only file tools: it
