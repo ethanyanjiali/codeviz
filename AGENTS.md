@@ -138,6 +138,8 @@ messages + diffs, created files). NOTES_VERSION 2.
 Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.11.1…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
+License: MITNC-1.0 (`LICENSE`, SPDX `LicenseRef-MITNC-1.0`, set in pyproject + desktop/package.json; the
+release bundles it as backend/LICENSE). Bundled third-party code keeps its own license (web/vendor/README.txt).
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

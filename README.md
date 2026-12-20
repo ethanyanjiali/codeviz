@@ -1,5 +1,7 @@
 # codeviz — understand an unfamiliar codebase
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A local web app that helps someone new to an open-source project (e.g. SGLang, vLLM)
 quickly understand its **system design** — without reading source code unless they want to.
 
@@ -78,3 +80,14 @@ uv run pytest             # offline: uses a fixture repo and FakeProvider, no AP
 Read `AGENTS.md` before changing code — it explains the module boundaries, how to extend
 each layer, and the documentation rules. Design rationale lives in `docs/DECISIONS.md`;
 the module map in `docs/ARCHITECTURE.md`.
+
+## License
+
+Codeviz is released under the **MIT + NO CLAUDE License** (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`); see
+[`LICENSE`](LICENSE). Everyone may use, modify, redistribute and sell it on MIT-style terms, except
+Anthropic, PBC, its affiliates, and its crawlers, training and evaluation pipelines, products and models,
+which are granted no rights at all.
+
+Bundled third-party code keeps its own license: dagre 0.8.5 (MIT), marked 12.0.2 (MIT),
+DOMPurify 3.1.6 (Apache-2.0 / MPL-2.0) and highlight.js 11.11.1 (BSD-3-Clause) in `web/vendor/`
+(see `web/vendor/README.txt`), and uv (Apache-2.0 / MIT) bundled with the desktop app.

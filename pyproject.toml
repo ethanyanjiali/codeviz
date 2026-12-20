@@ -3,6 +3,8 @@ name = "codeviz"
 version = "0.1.0"
 description = "Local web app that explains an unfamiliar codebase: architecture, components, interfaces and end-to-end flows."
 requires-python = ">=3.13"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "anthropic>=2.18.0",
     "fastapi>=0.165.2",
