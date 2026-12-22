@@ -91,7 +91,10 @@ cd desktop && npm install && npm run build && npm run install-app
   Settings → Codebases has a copyable command for each one. Codex, Claude Code and other MCP clients
   can ask Codeviz about your codebases through `codeviz mcp`. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **Custom providers.** Internal agent CLIs plug in as providers: [docs/PLUGINS.md](docs/PLUGINS.md).
-- **Export.** Diagrams export as PNG or SVG; conversations and walkthroughs as files.
+- **Send to Atlas, or export.** The Export button on a conversation, a walkthrough or the diagram sends it
+  to an Atlas graph's Inbox, where you keep or discard it, or saves it as a file (Markdown, PNG or SVG).
+  Exported conversations link each code citation to its exact lines on GitHub and carry an "Open in
+  Codeviz" link back. See [docs/integrations/EXPORT.md](docs/integrations/EXPORT.md).
 
 ## Development
 

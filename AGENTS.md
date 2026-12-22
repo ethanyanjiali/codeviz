@@ -135,7 +135,7 @@ v0.11.0 published 2026-12-18 (minor: Timeline): D-054c no raw commits (progress 
 then summary + Key PRs linked via `pr_url`), per-week `features` (several big updates, each with Ask),
 Ask about a milestone attaches `about: {kind: "milestone"}` → `milestone_context()` (write-up, key commits'
 messages + diffs, created files). NOTES_VERSION 2.
-Atlas side of D-048 pending (proposal given to the user). Next releases: patch bumps (0.11.1…).
+Atlas ships the local app intake of D-048 (Send to Atlas works; checked 2026-12-22 via /api/atlas/status). Next releases: patch bumps (0.11.1…).
 Releases are signed + notarized when the Developer ID cert and the `codeviz` notarytool profile are in the
 keychain (D-042); the app must never write inside its own bundle (signature).
 License: MITNC-1.0 (`LICENSE`, SPDX `LicenseRef-MITNC-1.0`, set in pyproject + desktop/package.json; the

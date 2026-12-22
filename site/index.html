@@ -101,7 +101,7 @@
   <a href="#walk"><span class="n">8</span>Walkthroughs</a>
   <a href="#timeline"><span class="n">9</span>Timeline &amp; Pull</a>
   <a href="#compare"><span class="n">10</span>Compare codebases</a>
-  <a href="#history"><span class="n">11</span>Conversations &amp; export</a>
+  <a href="#history"><span class="n">11</span>Conversations &amp; Atlas</a>
   <a href="#settings"><span class="n">12</span>Models &amp; settings</a>
   <a href="#remote"><span class="n">13</span>Remote dev boxes</a>
   <a href="#integrations"><span class="n">14</span>Other apps &amp; agents</a>
@@ -284,7 +284,7 @@
 </section>
 
 <section id="history">
-  <h2><span class="n">11</span>Conversations &amp; export</h2>
+  <h2><span class="n">11</span>Conversations, Atlas &amp; export</h2>
   <p class="sub">Pick up where you left off, and take things with you.</p>
   <div class="two">
     <figure><img src="images/recent.webp" width="1800" height="1125" loading="lazy" alt="The Recent conversations menu listing chats about sglang's scheduler"></figure>
@@ -293,8 +293,11 @@
         <li>The <b>Recent conversations</b> button (clock icon) lists every chat across your codebases and comparisons.
           Click one to jump back to its part, with the conversation open.</li>
         <li>If the diagram has changed since, the entry says the part is no longer in the diagram; the conversation is still there.</li>
-        <li><b>Export</b> the diagram as PNG or SVG with the button at the bottom left.</li>
-        <li>Conversations and walkthroughs export as files from their own export buttons.</li>
+        <li><b>Export</b> sits on every conversation, every walkthrough, and the diagram (bottom left). It offers two destinations:
+          <b>Send to Atlas</b>, which drops the item into the Atlas graph you pick, in its Inbox, to keep or discard;
+          or <b>Save file</b>: Markdown for conversations and walkthroughs, PNG or SVG for diagrams.</li>
+        <li>Exported conversations say which codebase and revision they came from, link each code citation to its exact lines
+          on GitHub, and include an <b>Open in Codeviz</b> link that brings you back to the same part.</li>
       </ul>
     </div>
   </div>
