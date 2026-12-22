@@ -140,6 +140,11 @@ Releases are signed + notarized when the Developer ID cert and the `codeviz` not
 keychain (D-042); the app must never write inside its own bundle (signature).
 License: MITNC-1.0 (`LICENSE`, SPDX `LicenseRef-MITNC-1.0`, set in pyproject + desktop/package.json; the
 release bundles it as backend/LICENSE). Bundled third-party code keeps its own license (web/vendor/README.txt).
+Tutorial site: `site/index.html` (plain HTML, one page per feature section), published to GitHub Pages
+(https://ethanyanjiali.github.io/codeviz/) by `.github/workflows/pages.yml` on pushes touching `site/`.
+README and site share the screenshots in `site/images/` (WebP, 1800 px wide, taken in headless Chrome at
+1440×900 @2x from cached public-repo data: sglang, vllm, MFlashKV). When a feature's UI changes, update
+its section and screenshot. Never show local paths, private repos or MCP server names in a screenshot.
 Public-text rule: describe remote setups with open-source equivalents (cloud VM, Chromium/LLVM-sized
 repo, devpi/Artifactory) — never a specific company's internal tools or hosts.
 

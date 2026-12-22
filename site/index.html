@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codeviz: a tour of every feature</title>
+<meta name="description" content="Codeviz turns any repository into a zoomable, AI-generated diagram of its system design. This tutorial walks through every feature.">
+<link rel="icon" href="images/icon.png">
+<style>
+  :root {
+    --bg: #f6f7fb; --card: #ffffff; --ink: #1b1d24; --muted: #5d6272; --line: #e3e5ee;
+    --accent: #6d5dfc; --accent-soft: #efedff; --code: #f1f2f7; --radius: 14px;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e0f14; --card: #171922; --ink: #e9eaf0; --muted: #a0a5b5; --line: #2a2d3a;
+            --accent: #9d92ff; --accent-soft: #24223d; --code: #20222d; }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+  body { margin: 0; font: 16px/1.65 var(--sans); color: var(--ink); background: var(--bg); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, kbd { font-family: var(--mono); font-size: .88em; background: var(--code); border-radius: 6px; padding: .1em .4em; }
+  kbd { border: 1px solid var(--line); border-bottom-width: 2px; }
+  pre { background: var(--code); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 14px/1.5 var(--mono); }
+  pre code { background: none; padding: 0; }
+
+  .hero { text-align: center; padding: 72px 24px 40px; background:
+          radial-gradient(1200px 400px at 50% -10%, var(--accent-soft), transparent 70%); }
+  .hero img.logo { width: 84px; height: 84px; }
+  .hero h1 { font-size: clamp(32px, 5vw, 52px); line-height: 1.1; margin: 16px 0 12px; letter-spacing: -.02em; }
+  .hero p.lede { font-size: 19px; color: var(--muted); max-width: 680px; margin: 0 auto 26px; }
+  .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  .btn { display: inline-block; padding: 11px 20px; border-radius: 999px; font-weight: 600; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:hover { text-decoration: none; filter: brightness(1.05); }
+  .hero figure { max-width: 1100px; margin: 44px auto 0; }
+
+  .layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 48px; max-width: 1180px; margin: 0 auto; padding: 24px 24px 96px; }
+  nav.toc { position: sticky; top: 24px; align-self: start; font-size: 14.5px; max-height: calc(100vh - 48px); overflow-y: auto; }
+  nav.toc .label { text-transform: uppercase; letter-spacing: .08em; font-size: 12px; color: var(--muted); margin: 0 0 8px 10px; }
+  nav.toc a { display: block; padding: 5px 10px; border-radius: 8px; color: var(--muted); }
+  nav.toc a:hover, nav.toc a.on { background: var(--accent-soft); color: var(--ink); text-decoration: none; }
+  nav.toc a .n { display: inline-block; width: 1.6em; color: var(--accent); font-variant-numeric: tabular-nums; }
+
+  main section { padding-top: 8px; margin-bottom: 64px; }
+  main h2 { font-size: 30px; letter-spacing: -.01em; margin: 0 0 6px; line-height: 1.25; }
+  main h2 .n { color: var(--accent); margin-right: .35em; }
+  main h3 { font-size: 19px; margin: 28px 0 6px; }
+  main p.sub { color: var(--muted); font-size: 17.5px; margin: 0 0 18px; }
+  main li { margin: 4px 0; }
+  figure { margin: 22px 0; }
+  figure img { width: 100%; height: auto; display: block; border-radius: var(--radius); border: 1px solid var(--line);
+               box-shadow: 0 18px 48px -24px rgba(20, 20, 60, .35); background: var(--card); }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; text-align: center; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .tip { background: var(--accent-soft); border-radius: 12px; padding: 12px 16px; margin: 18px 0; font-size: 15px; }
+  .tip b:first-child { color: var(--accent); }
+  .steps { counter-reset: s; list-style: none; padding: 0; }
+  .steps > li { counter-increment: s; position: relative; padding-left: 40px; margin: 12px 0; }
+  .steps > li::before { content: counter(s); position: absolute; left: 0; top: 1px; width: 26px; height: 26px; border-radius: 50%;
+                        background: var(--accent); color: #fff; font-size: 14px; font-weight: 700; display: grid; place-items: center; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; margin: 14px 0; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; }
+  footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; text-align: center; padding: 28px 24px 40px; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; gap: 0; }
+    nav.toc { position: static; max-height: none; margin-bottom: 32px; columns: 2; }
+    .two { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <img class="logo" src="images/icon.png" alt="">
+  <h1>Understand any codebase</h1>
+  <p class="lede">Codeviz turns a repository into a zoomable diagram of its system design. Click a part to have
+    it explained, dive into it, trace a request through it, or ask an AI agent that reads the code for you.</p>
+  <div class="cta">
+    <a class="btn primary" href="https://github.com/ethanyanjiali/codeviz/releases/latest">Download for macOS</a>
+    <a class="btn" href="https://github.com/ethanyanjiali/codeviz">View on GitHub</a>
+  </div>
+  <figure><img src="images/explain.webp" width="1800" height="1125" alt="Codeviz showing sglang's top-level diagram with the Request Scheduler explained in the side panel"></figure>
+</header>
+
+<div class="layout">
+<nav class="toc" aria-label="Tutorial sections">
+  <div class="label">Tutorial</div>
+  <a href="#install"><span class="n">1</span>Install</a>
+  <a href="#first"><span class="n">2</span>Your first codebase</a>
+  <a href="#diagram"><span class="n">3</span>Read the diagram</a>
+  <a href="#explain"><span class="n">4</span>Explain a part</a>
+  <a href="#dive"><span class="n">5</span>Dive in</a>
+  <a href="#chat"><span class="n">6</span>Ask questions</a>
+  <a href="#code"><span class="n">7</span>Read the code</a>
+  <a href="#walk"><span class="n">8</span>Walkthroughs</a>
+  <a href="#timeline"><span class="n">9</span>Timeline &amp; Pull</a>
+  <a href="#compare"><span class="n">10</span>Compare codebases</a>
+  <a href="#history"><span class="n">11</span>Conversations &amp; export</a>
+  <a href="#settings"><span class="n">12</span>Models &amp; settings</a>
+  <a href="#remote"><span class="n">13</span>Remote dev boxes</a>
+  <a href="#integrations"><span class="n">14</span>Other apps &amp; agents</a>
+  <a href="#faq"><span class="n">15</span>FAQ</a>
+</nav>
+
+<main>
+
+<section id="install">
+  <h2><span class="n">1</span>Install</h2>
+  <p class="sub">A Mac app that brings everything it needs. You just need an AI to sign in with.</p>
+  <ol class="steps">
+    <li>Download <code>Codeviz-&lt;version&gt;-mac-arm64.zip</code> from the
+      <a href="https://github.com/ethanyanjiali/codeviz/releases/latest">latest release</a> (Apple Silicon), unzip it,
+      and move <b>Codeviz.app</b> to Applications. It's signed and notarized, so it opens normally.</li>
+    <li>Open it. On first launch the app downloads Python and its own packages (it carries
+      <a href="https://docs.astral.sh/uv/">uv</a> for this), which needs internet once. The splash screen shows the progress.</li>
+    <li>Sign in to an AI. The default is your <b>Claude subscription</b>: install
+      <a href="https://docs.claude.com/en/docs/claude-code">Claude Code</a> and run <code>/login</code> in it.
+      You can switch to another provider later (<a href="#settings">section 12</a>).</li>
+  </ol>
+  <div class="tip"><b>Not on a Mac?</b> Codeviz also runs as a local web app on any OS:
+    <code>uv sync &amp;&amp; uv run codeviz</code>, then open <code>http://127.0.0.1:8765</code>. Everything in
+    this tutorial works the same in the browser.</div>
+  <p>Updates install from inside the app: <b>Settings → Updates</b>.</p>
+</section>
+
+<section id="first">
+  <h2><span class="n">2</span>Your first codebase</h2>
+  <p class="sub">Point Codeviz at a folder or a git URL. It maps the code and draws the top level.</p>
+  <ol class="steps">
+    <li>On the welcome screen, or in the codebase menu at the top left, paste a <b>local path</b>
+      (<code>~/src/myproject</code>) or a <b>git URL</b> (<code>https://github.com/vllm-project/vllm</code>)
+      and click <b>Analyze</b> or <b>Add</b>. Git URLs are cloned for you.</li>
+    <li>Codeviz indexes the code on your machine: files, classes, functions and imports. Python is parsed
+      precisely; JS/TS, Go, Rust, Java/Kotlin and C/C++/CUDA are indexed heuristically.</li>
+    <li>The AI reads that index and draws the <b>top-level diagram</b>. For a big repository this takes a minute or two.
+      It's cached, so opening the codebase again is instant.</li>
+  </ol>
+  <p>Switch between codebases from the same menu at the top left. To remove one, use <b>Settings → Codebases</b>.</p>
+</section>
+
+<section id="diagram">
+  <h2><span class="n">3</span>Read the diagram</h2>
+  <p class="sub">The major parts of the system and how they connect. Labels only, no code.</p>
+  <figure><img src="images/overview.webp" width="1800" height="1125" loading="lazy" alt="The top-level diagram of sglang: Request Router, API Frontends, Request Scheduler, Model Executor, Diffusion Engine, Models and Layers, KV Cache Memory and GPU Kernels"></figure>
+  <ul>
+    <li><b>Boxes</b> are parts of the system. <b>Arrows</b> show what flows between them. Select a part
+      and its connections light up with labels such as <i>tokenized requests</i> or <i>scheduled batches</i>.</li>
+    <li>Drag to pan and pinch or scroll to zoom; the controls at the bottom left zoom, fit the diagram, and export it.</li>
+    <li>The pill at the bottom says which model drew this level, when, and <b>how much of the code it covers</b>.
+      If a level leaves out a large folder, the pill names it.</li>
+    <li><b>Regenerate</b> redraws the level, <b>History</b> brings back earlier versions, and <b>Pull</b> fetches new
+      commits (<a href="#timeline">section 9</a>).</li>
+    <li>The moon/sun button switches between light and dark mode.</li>
+  </ul>
+</section>
+
+<section id="explain">
+  <h2><span class="n">4</span>Explain a part</h2>
+  <p class="sub">Click any box. The side panel tells you what it is before you read a line of code.</p>
+  <figure><img src="images/explain.webp" width="1800" height="1125" loading="lazy" alt="The Explain tab for the Request Scheduler, listing what it does, its interfaces and key terms"></figure>
+  <p>The <b>Explain</b> tab has:</p>
+  <ul>
+    <li><b>What it does</b>: a few plain bullet points.</li>
+    <li><b>Interfaces</b>: how other parts talk to it (IPC messages, CLI arguments, base classes, HTTP routes), each linked to its code.</li>
+    <li><b>Key terms</b>: the vocabulary you'll meet in this part, such as <i>continuous batching</i> or <i>chunked prefill</i>.</li>
+    <li><b>Where it lives</b>: the folders that make it up.</li>
+  </ul>
+  <p>The panel's other tabs are <b>Code</b> (<a href="#code">section 7</a>) and <b>Chat</b> (<a href="#chat">section 6</a>).
+    Drag the panel's edge to make it wider.</p>
+</section>
+
+<section id="dive">
+  <h2><span class="n">5</span>Dive in</h2>
+  <p class="sub">Every part is its own diagram. Go as deep as you like.</p>
+  <figure><img src="images/dive-dark.webp" width="1800" height="1125" loading="lazy" alt="Inside the Request Scheduler, in dark mode: Request Intake, Scheduler Event Loop, Batch Formation and Policy, and other sub-parts"></figure>
+  <ul>
+    <li>Click <b>Dive in</b> in the panel, or the small layers button on a box, to open that part's own diagram of sub-parts.</li>
+    <li>Dashed boxes marked <b>outside</b> are neighbors from the level above, so you can see what enters and leaves.</li>
+    <li>The breadcrumbs at the top left (<i>Overview › Request Scheduler</i>) take you back up.</li>
+    <li>A level is generated the first time you open it and cached after that.</li>
+  </ul>
+</section>
+
+<section id="chat">
+  <h2><span class="n">6</span>Ask questions</h2>
+  <p class="sub">An agent that already knows where you are in the diagram, and reads the code to answer.</p>
+  <figure><img src="images/chat.webp" width="1800" height="1125" loading="lazy" alt="Chat about the Scheduler Event Loop, with an answer that links to functions in scheduler.py"></figure>
+  <ul>
+    <li>Open the <b>Chat</b> tab on any part. The <b>Context</b> line shows what the agent is focused on
+      (<i>sglang › Request Scheduler › Scheduler Event Loop</i>).</li>
+    <li>Answers link to real code: click a name such as <code>run_scheduler_process</code> to open it.</li>
+    <li><b>Ask</b> in the top toolbar asks about the whole codebase instead of one part.</li>
+    <li>The agent sees the codebase's git history, so "what changed since <code>343d4262</code>?" works.</li>
+    <li>The buttons above the conversation export it, show past conversations, and start a new one.
+      Older conversations are kept, never deleted.</li>
+  </ul>
+  <div class="tip"><b>What can the agent do?</b> By default it can read and search the code, and optionally search the web
+    and use your MCP tools. Running shell commands is off unless you turn it on (Settings → Model → Chat agent).
+    Diagrams are always generated read-only.</div>
+</section>
+
+<section id="code">
+  <h2><span class="n">7</span>Read the code</h2>
+  <p class="sub">When you're ready for source code, Codeviz tells you where to start.</p>
+  <h3>The Code tab</h3>
+  <figure><img src="images/code-guide.webp" width="1800" height="1125" loading="lazy" alt="The Code tab for the Request Scheduler: Start reading here lists ScheduleBatch, Req and io_struct.py, followed by each sub-part's key classes"></figure>
+  <ul>
+    <li><b>Start reading here</b> lists the 4–8 places to read first, in order, each with one line on why.
+      If a part doesn't have it yet, <b>Pick key code</b> asks the AI to choose them.</li>
+    <li>Below that, <b>Inside &lt;part&gt;</b> lists each sub-part's main classes and functions, with file and line.</li>
+  </ul>
+  <h3>The code browser</h3>
+  <figure><img src="images/code-view.webp" width="1800" height="1125" loading="lazy" alt="The code browser showing scheduler.py, with files colored by the diagram part they belong to"></figure>
+  <ul>
+    <li>Open it with <b>Open code</b>, the <code>&lt;/&gt;</code> button, or <b>Code</b> in the top toolbar.</li>
+    <li>Files are colored by the part they belong to. Filter by part, or pick <b>Not in diagram</b> to see what the diagram leaves out.</li>
+    <li>Switch the tree between <b>Folders</b> and <b>Components</b>, or search all files with <b>Text</b>.</li>
+    <li><kbd>⌘</kbd>-click a name to jump to its definition. <b>Symbols</b> lists everything in the file.</li>
+    <li>The breadcrumb under the file name shows where the file sits in the diagram; <b>Show in diagram</b> takes you there.
+      <b>VS Code</b> and <b>Cursor</b> open the file in your editor. <kbd>Esc</kbd> returns to the diagram.</li>
+  </ul>
+</section>
+
+<section id="walk">
+  <h2><span class="n">8</span>Walkthroughs</h2>
+  <p class="sub">Trace how something actually flows through the code, step by step, on the diagram.</p>
+  <div class="two">
+    <figure><img src="images/walkthrough-pick.webp" width="1800" height="1125" loading="lazy" alt="The Walkthroughs menu with a question box, a saved journey and suggested ideas"></figure>
+    <figure><img src="images/walkthrough.webp" width="1800" height="1125" loading="lazy" alt="A nine-step walkthrough, with step 1 explained on the left and the steps numbered on the diagram"></figure>
+  </div>
+  <ol class="steps">
+    <li>Click the <b>Walkthroughs</b> button in the toolbar (the path icon).</li>
+    <li>Type a question, such as <i>"What happens to a request?"</i>, <i>"How is X integrated?"</i> or
+      <i>"What would I change to add Y?"</i>, and click <b>Trace</b>. Or pick one of the <b>Suggested</b> ideas.</li>
+    <li>Codeviz works out which kind you asked for: a <b>Journey</b> (follow data or a request end to end),
+      a <b>Feature tour</b> (how one feature is spread across the code), or a <b>Change plan</b> (where you'd edit to make a change).</li>
+    <li>Step through it with the arrows. The diagram highlights the part for each step and numbers the boxes.
+      Each step names what it hands off and links to the code.</li>
+    <li>Where the path depends on configuration, the walkthrough says so and offers forks
+      (<i>"The link uses Ascend UDMA"</i>). <b>Ask about this step</b> opens the chat on that step.</li>
+  </ol>
+  <p>Walkthroughs are saved per codebase, and can be exported or redone.</p>
+</section>
+
+<section id="timeline">
+  <h2><span class="n">9</span>Timeline &amp; Pull</h2>
+  <p class="sub">See how the codebase evolved, and how its big features got in.</p>
+  <figure><img src="images/timeline.webp" width="1800" height="1125" loading="lazy" alt="The timeline strip under sglang's diagram, with a milestone about vendored FA4 kernels and kernel dispatch consolidation"></figure>
+  <ul>
+    <li>Click the <b>Timeline</b> button in the toolbar. The strip runs from the first commit Codeviz saw
+      (when it first cloned or opened the code) to now, with a tick for every commit on the main branch.</li>
+    <li><b>Milestones</b> (the dots) mark major updates, at most one a week: new areas of code, big reworks of a part, very large changes.
+      The AI writes each one up: a headline, what changed and how it fits the architecture, and <b>why it matters</b>.</li>
+    <li>A busy week lists each big update separately, with its key pull requests linked to GitHub.</li>
+    <li><b>Ask about this</b>, or <b>Ask</b> on one update, opens the chat with that milestone's commits, code changes and
+      new files attached, so the agent can explain how the feature was designed.</li>
+    <li>Drag along the strip to see the diagram as of a date: parts a milestone <span style="color:#16a34a">added</span>
+      or <span style="color:#d97706">changed</span> are tinted.</li>
+  </ul>
+  <h3>Keeping up to date</h3>
+  <p>Click <b>Pull</b> in the pill under the diagram to fetch new commits from the remote and re-index, without leaving the app.
+    It only fast-forwards; if you have local changes or the branch has diverged, it tells you instead.
+    When the code has changed a lot, <b>Regenerate</b> redraws the diagram.</p>
+</section>
+
+<section id="compare">
+  <h2><span class="n">10</span>Compare codebases</h2>
+  <p class="sub">Two or three similar projects, matched role by role.</p>
+  <figure><img src="images/compare.webp" width="1800" height="1125" loading="lazy" alt="sglang and vllm compared role by role, with each row marked Different, Only one or Similar"></figure>
+  <ol class="steps">
+    <li>Click the <b>Compare</b> button in the toolbar (two columns) and pick 2 or 3 codebases. The first one is the base.</li>
+    <li>Codeviz lines up their parts by role (<i>KV cache and prefix reuse</i>, <i>Scheduling and continuous batching</i>, …)
+      and marks each row <b>Similar</b>, <b>Different</b> or <b>Only one</b>.</li>
+    <li>Click a row for the details: how each codebase does it, and the tradeoff. Click a part chip to open it in its own codebase.</li>
+    <li><b>Ask</b> chats about the comparison as a whole; each row has its own <b>Chat</b> too. <b>Rebuild</b> redoes it after the diagrams change.</li>
+  </ol>
+  <figure><img src="images/compare-detail.webp" width="1800" height="1125" loading="lazy" alt="Details for the KV cache row: sglang's radix tree compared with vllm's paged blocks, and the tradeoff"></figure>
+</section>
+
+<section id="history">
+  <h2><span class="n">11</span>Conversations &amp; export</h2>
+  <p class="sub">Pick up where you left off, and take things with you.</p>
+  <div class="two">
+    <figure><img src="images/recent.webp" width="1800" height="1125" loading="lazy" alt="The Recent conversations menu listing chats about sglang's scheduler"></figure>
+    <div>
+      <ul>
+        <li>The <b>Recent conversations</b> button (clock icon) lists every chat across your codebases and comparisons.
+          Click one to jump back to its part, with the conversation open.</li>
+        <li>If the diagram has changed since, the entry says the part is no longer in the diagram; the conversation is still there.</li>
+        <li><b>Export</b> the diagram as PNG or SVG with the button at the bottom left.</li>
+        <li>Conversations and walkthroughs export as files from their own export buttons.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="settings">
+  <h2><span class="n">12</span>Models &amp; settings</h2>
+  <p class="sub">Bring your own AI, and decide what the chat agent may do.</p>
+  <figure><img src="images/settings-model.webp" width="1400" height="871" loading="lazy" alt="Settings, Model page: provider, model, effort and the chat agent's tools"></figure>
+  <p>Open <b>Settings</b> (gear icon), or click the model name at the top right.</p>
+  <table>
+    <tr><th>Provider</th><th>How to sign in</th></tr>
+    <tr><td>Claude subscription (default)</td><td>Claude Code CLI, <code>/login</code> with your Pro/Max account. Make sure <code>ANTHROPIC_API_KEY</code> isn't exported.</td></tr>
+    <tr><td>ChatGPT plan</td><td>Codex CLI, <code>codex login</code></td></tr>
+    <tr><td>Google account</td><td>Antigravity CLI, <code>agy</code></td></tr>
+    <tr><td>Grok</td><td>Grok Build CLI, <code>grok login</code></td></tr>
+    <tr><td>Anthropic API</td><td><code>ant auth login</code> or <code>ANTHROPIC_API_KEY</code></td></tr>
+    <tr><td>OpenAI-compatible (OpenAI, Gemini, OpenRouter, Ollama, vLLM, SGLang…)</td><td>The preset's environment variable, or a key typed in (kept in memory only)</td></tr>
+    <tr><td>Your own agent CLI</td><td>A plugin: see <a href="https://github.com/ethanyanjiali/codeviz/blob/main/docs/PLUGINS.md">docs/PLUGINS.md</a></td></tr>
+  </table>
+  <h3>Other settings</h3>
+  <ul>
+    <li><b>Chat agent</b>: allow web search, your MCP servers, and (off by default) shell commands.</li>
+    <li><b>Codebases</b>: re-index or remove a codebase, and copy commands that open it from other apps.</li>
+    <li><b>Storage</b>: keep diagrams and conversations in iCloud Drive to share them between your Macs.</li>
+    <li><b>Connections</b>: remote dev boxes (<a href="#remote">section 13</a>). <b>Integrations</b>: MCP and other apps (<a href="#integrations">section 14</a>).</li>
+    <li><b>Appearance</b> and <b>Updates</b>.</li>
+  </ul>
+</section>
+
+<section id="remote">
+  <h2><span class="n">13</span>Remote dev boxes</h2>
+  <p class="sub">For code that lives on a cloud VM and is too big, or not allowed, to pull to your laptop.</p>
+  <p><b>Settings → Connections</b> runs Codeviz's backend on the box over SSH and shows it in a window on your Mac.
+    Indexing, search, diagrams and chat all run on the box, with the box's own AI sign-in; nothing from the box is
+    stored on the Mac.</p>
+  <ul>
+    <li>Needs SSH access (<code>ssh devbox true</code> must work) and Python 3.13+ on the box. Second-factor prompts are fine.</li>
+    <li>The box needs no package index: the Mac builds and copies the packages.</li>
+    <li>Without an AI tool on the box, the connection is browse-only (code browser and search).</li>
+  </ul>
+  <p>Details: <a href="https://github.com/ethanyanjiali/codeviz/blob/main/docs/REMOTE.md">docs/REMOTE.md</a>.</p>
+</section>
+
+<section id="integrations">
+  <h2><span class="n">14</span>Other apps &amp; agents</h2>
+  <p class="sub">Open Codeviz from anywhere, and let your coding agents ask it about a codebase.</p>
+  <h3>Open a codebase</h3>
+<pre><code>open "codeviz://open?source=/path/to/repo"
+open "codeviz://open?source=/path/to/repo&amp;path=scheduler&amp;sel=loop"   # jump to a part</code></pre>
+  <p><b>Settings → Codebases</b> has a ready-made command for each codebase, plus instructions you can paste to an agent.</p>
+  <h3>MCP server</h3>
+  <p>Codex, Claude Code and other MCP clients can use Codeviz's saved diagrams and its chat agent:
+    <code>list_codebases</code>, <code>codebase_overview</code>, <code>component_detail</code>, <code>ask_codebase</code>,
+    <code>trace_walkthrough</code>, <code>search_code</code>, <code>read_code</code> and <code>find_symbol</code>.
+    <b>Settings → Integrations</b> shows the exact config snippet for your installation.</p>
+  <p>More, including the HTTP API: <a href="https://github.com/ethanyanjiali/codeviz/blob/main/docs/INTEGRATION.md">docs/INTEGRATION.md</a>.</p>
+</section>
+
+<section id="faq">
+  <h2><span class="n">15</span>FAQ</h2>
+  <h3>Does my code leave my machine?</h3>
+  <p>Indexing runs locally. The AI provider you choose sees the parts of the code it reads to draw diagrams and
+    answer questions, the same as when you use that provider's own tool. With a local model (Ollama, vLLM, SGLang)
+    nothing leaves your machine.</p>
+  <h3>Does it cost anything?</h3>
+  <p>Codeviz is free. AI usage counts toward your provider's plan or API bill. Diagrams and explanations are cached,
+    so you pay for each one once.</p>
+  <h3>The diagram missed something.</h3>
+  <p>Check the coverage note in the pill under the diagram, look at <b>Not in diagram</b> in the code browser,
+    or <b>Regenerate</b> the level. A different model can draw a different map, and <b>History</b> keeps the old one.</p>
+  <h3>Which languages work?</h3>
+  <p>Python precisely; JS/TS, Go, Rust, Java/Kotlin and C/C++/CUDA heuristically. The chat agent reads any file.</p>
+</section>
+
+</main>
+</div>
+
+<footer>
+  Codeviz is released under the <a href="https://github.com/ethanyanjiali/codeviz/blob/main/LICENSE">MITNC-1.0 license</a>.
+  Screenshots show the open-source <a href="https://github.com/sgl-project/sglang">sglang</a>,
+  <a href="https://github.com/vllm-project/vllm">vllm</a> and <a href="https://github.com/MiniMax-AI/MFlashKV">MFlashKV</a> projects.
+</footer>
+
+<script>
+  // Highlight the section in view in the table of contents.
+  const links = [...document.querySelectorAll("nav.toc a")];
+  const byId = new Map(links.map((a) => [a.hash.slice(1), a]));
+  const seen = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) {
+      links.forEach((a) => a.classList.remove("on"));
+      byId.get(e.target.id)?.classList.add("on");
+    }
+  }, { rootMargin: "-20% 0px -70% 0px" });
+  document.querySelectorAll("main section").forEach((s) => seen.observe(s));
+</script>
+</body>
+</html>
