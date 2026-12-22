@@ -14,7 +14,7 @@ cd desktop && npm install && npm run build && npm run install-app   # → /Appli
 
 Requirements on the machine: `uv` on the login-shell PATH, and this project folder (the app runs
 the Python backend from it; its location is recorded at build time in `desktop/project.json`).
-For the default "Claude subscription" provider, the `claude` CLI logged in with `/login`.
+For the default "ChatGPT plan" provider, the `codex` CLI signed in with `codex login`.
 
 Start it like any Mac app (Finder, Spotlight, Dock) or with `open -a Codeviz`. Only one instance
 runs; further open requests are handed to it.

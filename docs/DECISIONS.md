@@ -6,6 +6,18 @@ dependency choice). Never rewrite history; supersede with a new entry instead.
 
 ---
 
+## D-055 · 2026-12-22 · ChatGPT (Codex CLI) is the default provider; public docs don't mention Claude
+
+**Decided with the user.** `codex_cli` is first in `PRESETS`, so it is what a new installation picks,
+and what `default_provider_cfg()` tries first for MCP / knowledge-API questions that name no provider
+(the first preset that can run here still wins, so a Mac with only Claude Code keeps working).
+People who already chose a provider keep it (the UI stores the choice per machine).
+The Claude Code and Anthropic presets stay in the app; the README and the tutorial site no longer
+mention them (the license's own name and terms are the only exception). Screenshots show the ChatGPT
+provider and leave out the name of the model that drew a level.
+
+---
+
 ## D-054 · 2026-12-18 · Timeline phase 1: weekly milestones from the main branch, no AI
 
 docs/PLAN-timeline.md, decided with the user: start where Codeviz first saw the code, milestones

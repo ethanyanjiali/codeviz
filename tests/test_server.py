@@ -28,7 +28,7 @@ def test_end_to_end_with_fake_provider(tmp_path, mini_repo, canned):
     app = create_app(Store(tmp_path / "data"), JobManager(), tmp_path / "clones",
                      provider_factory=lambda cfg: fake)
     c = TestClient(app)
-    assert c.get("/api/presets").json()[0]["id"] == "claude_code"
+    assert c.get("/api/presets").json()[0]["id"] == "codex_cli"
 
     rid = wait(c, c.post("/api/repos", json={"source": str(mini_repo)}).json())["repo_id"]
     assert c.get("/api/repos").json()[0]["id"] == rid

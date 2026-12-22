@@ -34,10 +34,10 @@ From there, every part can be explained, opened as its own diagram, traced throu
 The full tour, with every feature step by step, is on the **[tutorial site](https://ethanyanjiali.github.io/codeviz/)**.
 
 Works on any repository, from a local folder or a git URL. Python is parsed precisely; JS/TS, Go,
-Rust, Java/Kotlin and C/C++/CUDA are indexed heuristically. Bring your own AI: your Claude
-subscription (via Claude Code), your ChatGPT plan (via Codex CLI), Google account (via Antigravity
-CLI), Grok (via Grok Build CLI), the Anthropic API, or any OpenAI-compatible endpoint (OpenAI,
-Gemini, OpenRouter, Ollama, self-hosted vLLM/SGLang).
+Rust, Java/Kotlin and C/C++/CUDA are indexed heuristically. Bring your own AI: your ChatGPT plan
+(via Codex CLI, the default), Google account (via Antigravity CLI), Grok (via Grok Build CLI), any
+OpenAI-compatible endpoint (OpenAI, Gemini, OpenRouter, Ollama, self-hosted vLLM/SGLang), or your
+own agent CLI as a plugin.
 
 ## Getting started
 
@@ -47,8 +47,9 @@ Gemini, OpenRouter, Ollama, self-hosted vLLM/SGLang).
 2. Move **Codeviz.app** to Applications and open it. It's signed and notarized by Apple. Nothing else
    to install: the app carries its own [uv](https://docs.astral.sh/uv/), which downloads Python and
    the backend's packages on first launch (needs internet once; the splash screen says so while it works).
-3. Pick an AI provider. The default is your Claude subscription: install Claude Code and log in with
-   `/login`. Or use the Codex, Antigravity or Grok CLIs, an API key, or a plugin (Settings → Model).
+3. Pick an AI provider. The default is your ChatGPT plan: install the
+   [Codex CLI](https://github.com/openai/codex) and sign in with `codex login`. Or use the Antigravity
+   or Grok CLIs, an API key, or a plugin (Settings → Model).
 4. Click the codebase menu (top left), paste a local path or a git URL, and click **Add**. Codeviz
    indexes it and draws the top-level diagram, which takes a minute or two for a large repository.
 5. Click a part to read about it, **Dive in** to go deeper, and ask questions in **Chat**.
@@ -63,12 +64,10 @@ uv run codeviz            # → http://127.0.0.1:8765
 ```
 
 Credentials, depending on the provider you pick in the UI:
-- **Claude subscription (Pro/Max)**: the default. Uses the Claude Code CLI (`claude`), so log in
-  to Claude Code with your claude.ai account (`/login` inside `claude`). Counts toward your
-  plan's usage limits. Make sure `ANTHROPIC_API_KEY` isn't exported, or Claude Code uses it instead.
-- **Codex / Antigravity / Grok Build CLIs**: install the CLI and sign in (`codex login`, `agy`,
-  `grok login`). Codeviz runs it headless and read-only; usage counts toward that account's plan.
-- **Anthropic API** (Console billing): `ant auth login` or `export ANTHROPIC_API_KEY=...`.
+- **ChatGPT plan**: the default. Uses the Codex CLI (`codex`), so sign in with `codex login`.
+  Codeviz runs it headless and read-only; usage counts toward your ChatGPT plan's limits.
+- **Antigravity / Grok Build CLIs**: install the CLI and sign in (`agy`, `grok login`). Usage counts
+  toward that account's plan.
 - **OpenAI-compatible**: the preset's env var (`OPENAI_API_KEY`, `GEMINI_API_KEY`, …) or a key
   typed into the UI. Typed keys stay in page memory only.
 
@@ -88,10 +87,11 @@ cd desktop && npm install && npm run build && npm run install-app
   shows it in a window on your Mac. Indexing, search and AI run on the box; nothing from it is stored
   on the Mac. The box needs Python 3.13+ and SSH access. See [docs/REMOTE.md](docs/REMOTE.md).
 - **Open from other apps and agents.** `open "codeviz://open?source=/path/to/repo"` opens a codebase;
-  Settings → Codebases has a copyable command for each one. Codex, Claude Code and other MCP clients
+  Settings → Codebases has a copyable command for each one. Codex and other MCP clients
   can ask Codeviz about your codebases through `codeviz mcp`. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **Custom providers.** Internal agent CLIs plug in as providers: [docs/PLUGINS.md](docs/PLUGINS.md).
-- **Send to Atlas, or export.** The Export button on a conversation, a walkthrough or the diagram sends it
+- **Send to Atlas, or export.** [Atlas](https://github.com/ethanyanjiali/frontier-atlas) is a local-first
+  AI knowledge workspace. The Export button on a conversation, a walkthrough or the diagram sends it
   to an Atlas graph's Inbox, where you keep or discard it, or saves it as a file (Markdown, PNG or SVG).
   Exported conversations link each code citation to its exact lines on GitHub and carry an "Open in
   Codeviz" link back. See [docs/integrations/EXPORT.md](docs/integrations/EXPORT.md).

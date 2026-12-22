@@ -58,15 +58,15 @@ class ProviderConfig:
         return re.sub(r"[^A-Za-z0-9._-]+", "_", f"{self.kind}-{self.model}")
 
 
-PRESETS = [
-    {"id": "claude_code", "capabilities": ["web", "mcp", "shell"], "mcp_allowlist": True, "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
-     "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
-     "note": "Runs `claude -p` (diagrams read-only; chat uses the Chat agent tools below). Billed to whatever "
-             "Claude Code is logged in with (/login with your Claude Pro/Max account); counts toward your plan's limits."},
+PRESETS = [                 # order matters: the first one that runs is the default (D-055)
     {"id": "codex_cli", "capabilities": ["web", "mcp", "shell"], "mcp_allowlist": True, "label": "ChatGPT plan (via Codex CLI)", "kind": "codex_cli", "cli": True, "short": "Codex",
      "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
      "note": "Runs `codex exec` (read-only sandbox, unless Shell is on for chat). Billed to whatever Codex is "
              "logged in with (`codex login`); counts toward your ChatGPT plan's limits."},
+    {"id": "claude_code", "capabilities": ["web", "mcp", "shell"], "mcp_allowlist": True, "label": "Claude subscription (via Claude Code CLI)", "kind": "claude_code", "cli": True, "short": "Claude · subscription",
+     "base_url": None, "api_key_env": None, "model": "default", "effort": "", "key_optional": True,
+     "note": "Runs `claude -p` (diagrams read-only; chat uses the Chat agent tools below). Billed to whatever "
+             "Claude Code is logged in with (/login with your Claude Pro/Max account); counts toward your plan's limits."},
     {"id": "antigravity_cli", "capabilities": ["web", "mcp", "shell"], "label": "Google account (via Antigravity CLI)", "kind": "antigravity_cli", "cli": True,
      "short": "Antigravity", "base_url": None, "api_key_env": None, "model": "default", "effort": "",
      "key_optional": True,

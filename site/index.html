@@ -119,8 +119,8 @@
       and move <b>Codeviz.app</b> to Applications. It's signed and notarized, so it opens normally.</li>
     <li>Open it. On first launch the app downloads Python and its own packages (it carries
       <a href="https://docs.astral.sh/uv/">uv</a> for this), which needs internet once. The splash screen shows the progress.</li>
-    <li>Sign in to an AI. The default is your <b>Claude subscription</b>: install
-      <a href="https://docs.claude.com/en/docs/claude-code">Claude Code</a> and run <code>/login</code> in it.
+    <li>Sign in to an AI. The default is your <b>ChatGPT plan</b>: install the
+      <a href="https://github.com/openai/codex">Codex CLI</a> and run <code>codex login</code>.
       You can switch to another provider later (<a href="#settings">section 12</a>).</li>
   </ol>
   <div class="tip"><b>Not on a Mac?</b> Codeviz also runs as a local web app on any OS:
@@ -294,7 +294,8 @@
           Click one to jump back to its part, with the conversation open.</li>
         <li>If the diagram has changed since, the entry says the part is no longer in the diagram; the conversation is still there.</li>
         <li><b>Export</b> sits on every conversation, every walkthrough, and the diagram (bottom left). It offers two destinations:
-          <b>Send to Atlas</b>, which drops the item into the Atlas graph you pick, in its Inbox, to keep or discard;
+          <b>Send to Atlas</b>, which drops the item into the <a href="https://github.com/ethanyanjiali/frontier-atlas">Atlas</a>
+          graph you pick (Atlas is a local-first AI knowledge workspace), in its Inbox, to keep or discard;
           or <b>Save file</b>: Markdown for conversations and walkthroughs, PNG or SVG for diagrams.</li>
         <li>Exported conversations say which codebase and revision they came from, link each code citation to its exact lines
           on GitHub, and include an <b>Open in Codeviz</b> link that brings you back to the same part.</li>
@@ -310,11 +311,9 @@
   <p>Open <b>Settings</b> (gear icon), or click the model name at the top right.</p>
   <table>
     <tr><th>Provider</th><th>How to sign in</th></tr>
-    <tr><td>Claude subscription (default)</td><td>Claude Code CLI, <code>/login</code> with your Pro/Max account. Make sure <code>ANTHROPIC_API_KEY</code> isn't exported.</td></tr>
-    <tr><td>ChatGPT plan</td><td>Codex CLI, <code>codex login</code></td></tr>
+    <tr><td>ChatGPT plan (default)</td><td>Codex CLI, <code>codex login</code></td></tr>
     <tr><td>Google account</td><td>Antigravity CLI, <code>agy</code></td></tr>
     <tr><td>Grok</td><td>Grok Build CLI, <code>grok login</code></td></tr>
-    <tr><td>Anthropic API</td><td><code>ant auth login</code> or <code>ANTHROPIC_API_KEY</code></td></tr>
     <tr><td>OpenAI-compatible (OpenAI, Gemini, OpenRouter, Ollama, vLLM, SGLang…)</td><td>The preset's environment variable, or a key typed in (kept in memory only)</td></tr>
     <tr><td>Your own agent CLI</td><td>A plugin: see <a href="https://github.com/ethanyanjiali/codeviz/blob/main/docs/PLUGINS.md">docs/PLUGINS.md</a></td></tr>
   </table>
@@ -350,7 +349,7 @@
 open "codeviz://open?source=/path/to/repo&amp;path=scheduler&amp;sel=loop"   # jump to a part</code></pre>
   <p><b>Settings → Codebases</b> has a ready-made command for each codebase, plus instructions you can paste to an agent.</p>
   <h3>MCP server</h3>
-  <p>Codex, Claude Code and other MCP clients can use Codeviz's saved diagrams and its chat agent:
+  <p>Codex and other MCP clients can use Codeviz's saved diagrams and its chat agent:
     <code>list_codebases</code>, <code>codebase_overview</code>, <code>component_detail</code>, <code>ask_codebase</code>,
     <code>trace_walkthrough</code>, <code>search_code</code>, <code>read_code</code> and <code>find_symbol</code>.
     <b>Settings → Integrations</b> shows the exact config snippet for your installation.</p>
